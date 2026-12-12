@@ -1,0 +1,161 @@
+//! `search`: regex/literal content search, gitignore-aware, grouped output.
+
+use globset::GlobBuilder;
+use ignore::WalkBuilder;
+use regex::RegexBuilder;
+use serde::Deserialize;
+
+use super::{ToolError, ToolResult};
+use crate::policy::path::Intent;
+use crate::server::AppState;
+use crate::util::clip_line;
+
+fn d_dot() -> String {
+    ".".into()
+}
+
+#[derive(Deserialize)]
+pub struct SearchArgs {
+    pattern: String,
+    #[serde(default = "d_dot")]
+    path: String,
+    #[serde(default)]
+    glob: Option<String>,
+    #[serde(default)]
+    literal: bool,
+    #[serde(default)]
+    ignore_case: bool,
+    #[serde(default)]
+    context: Option<usize>,
+    #[serde(default)]
+    max_results: Option<usize>,
+    #[serde(default)]
+    hidden: bool,
+    /// Only list matching files (with match counts).
+    #[serde(default)]
+    files_only: bool,
+}
+
+pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
+    if a.pattern.is_empty() {
+        return Err(ToolError::msg("pattern is empty"));
+    }
+    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+    let pat = if a.literal {
+        regex::escape(&a.pattern)
+    } else {
+        a.pattern.clone()
+    };
+    let re = RegexBuilder::new(&pat)
+        .case_insensitive(a.ignore_case)
+        .size_limit(10 * 1024 * 1024)
+        .build()
+        .map_err(|e| ToolError::msg(format!("bad regex: {e}")))?;
+    let glob = match &a.glob {
+        Some(g) => Some(
+            GlobBuilder::new(g)
+                .literal_separator(false)
+                .build()
+                .map_err(|e| ToolError::msg(format!("bad glob: {e}")))?
+                .compile_matcher(),
+        ),
+        None => None,
+    };
+    let ctx = a.context.unwrap_or(0).min(10);
+    let max = a.max_results.unwrap_or(100).clamp(1, 2000);
+    let budget = app.cfg.limits.max_output_chars.saturating_sub(300);
+    let max_file = app.cfg.limits.max_file_bytes;
+
+    let mut out = String::new();
+    let mut matches = 0usize;
+    let mut files = 0usize;
+    let mut truncated = false;
+
+    let walker = WalkBuilder::new(&r.abs)
+        .hidden(!a.hidden)
+        .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .build();
+    'files: for entry in walker.flatten() {
+        if entry.path_is_symlink() || !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let p = entry.path();
+        if let Some(g) = &glob {
+            let rel = p.strip_prefix(&r.abs).unwrap_or(p);
+            let name_match = p.file_name().map(|n| g.is_match(n)).unwrap_or(false);
+            if !g.is_match(rel) && !name_match {
+                continue;
+            }
+        }
+        let Some(text) = super::fs::read_text_for_search(&app.guard, p, max_file) else {
+            continue;
+        };
+        if !re.is_match(&text) {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| re.is_match(l))
+            .map(|(i, _)| i)
+            .collect();
+        if hits.is_empty() {
+            continue; // multi-line match only; skip in line mode
+        }
+        files += 1;
+        let name = app.guard.display_abs(p);
+        if a.files_only {
+            out.push_str(&format!("{name} ({})\n", hits.len()));
+            matches += hits.len();
+            if matches >= max || out.len() >= budget {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
+        out.push_str(&name);
+        out.push('\n');
+        let mut last_printed: Option<usize> = None;
+        for &h in &hits {
+            if matches >= max || out.len() >= budget {
+                truncated = true;
+                break 'files;
+            }
+            matches += 1;
+            let start = h.saturating_sub(ctx);
+            let end = (h + ctx).min(lines.len() - 1);
+            if let Some(lp) = last_printed {
+                if start > lp + 1 {
+                    out.push_str("  --\n");
+                }
+            }
+            let from = last_printed.map(|lp| (lp + 1).max(start)).unwrap_or(start);
+            for (i, line) in lines.iter().enumerate().take(end + 1).skip(from) {
+                let sep = if i == h || re.is_match(line) && hits.binary_search(&i).is_ok() {
+                    ':'
+                } else {
+                    '-'
+                };
+                out.push_str(&format!(
+                    "  {}{} {}\n",
+                    i + 1,
+                    sep,
+                    clip_line(line.trim_end(), 400)
+                ));
+            }
+            last_printed = Some(end.max(last_printed.unwrap_or(0)));
+        }
+    }
+    if matches == 0 {
+        return Ok("no matches".into());
+    }
+    let mut footer = format!("[{matches} match(es) in {files} file(s)");
+    if truncated {
+        footer.push_str("; stopped early, narrow path/glob or raise max_results");
+    }
+    footer.push_str("]\n");
+    out.push_str(&footer);
+    Ok(out)
+}

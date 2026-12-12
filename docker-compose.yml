@@ -1,0 +1,23 @@
+# docker compose up -d   (see README "Docker")
+# cloudflared shares the server's network namespace, so the server can stay on
+# 127.0.0.1 and no port is published on the host.
+services:
+  workbench:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    volumes:
+      - ./deploy/docker-config.toml:/config/config.toml:ro
+      - ./data:/data
+      - ${WORKSPACE:?set WORKSPACE=/path/to/code in .env}:/workspace
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+    network_mode: "service:workbench"
+    depends_on: [workbench]

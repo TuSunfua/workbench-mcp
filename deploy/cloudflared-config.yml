@@ -1,0 +1,10 @@
+# ~/.cloudflared/config.yml
+tunnel: YOUR_TUNNEL_ID
+credentials-file: /home/YOUR_USER/.cloudflared/YOUR_TUNNEL_ID.json
+
+ingress:
+  - hostname: mcp.example.com
+    service: http://127.0.0.1:8787
+    originRequest:
+      connectTimeout: 10s
+  - service: http_status:404

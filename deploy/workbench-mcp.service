@@ -1,0 +1,42 @@
+# /etc/systemd/system/workbench-mcp.service
+# Replace YOUR_USER and the paths, then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now workbench-mcp
+[Unit]
+Description=workbench-mcp (remote MCP server for Claude)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=YOUR_USER
+Environment=WORKBENCH_MCP_CONFIG=/home/YOUR_USER/.config/workbench-mcp/config.toml
+ExecStart=/usr/local/bin/workbench-mcp serve
+Restart=on-failure
+RestartSec=3
+
+# Sandboxing: the process can write only the workspace and its data dir.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/YOUR_USER/code /home/YOUR_USER/.local/share/workbench-mcp
+# If you allowlist cargo/npm, they also need their caches, e.g.:
+# ReadWritePaths=/home/YOUR_USER/.cargo /home/YOUR_USER/.npm
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

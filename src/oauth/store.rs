@@ -1,0 +1,450 @@
+//! OAuth state: registered clients, refresh-token families and access tokens.
+//! Only SHA-256 hashes of tokens are kept, in memory and in `state.json` (0600),
+//! so a leaked state file does not leak usable tokens.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+use crate::util::{now_secs, random_token, sha256_b64};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Client {
+    pub client_id: String,
+    pub client_name: Option<String>,
+    pub redirect_uris: Vec<String>,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RefreshRec {
+    client_id: String,
+    family: String,
+    scope: String,
+    expires_at: u64,
+    used: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessRec {
+    pub client_id: String,
+    pub family: String,
+    pub scope: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Persisted {
+    clients: HashMap<String, Client>,
+    refresh: HashMap<String, RefreshRec>,
+    access: HashMap<String, AccessRec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub state: Option<String>,
+    pub code_challenge: String,
+    pub scope: String,
+    pub created: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CodeRec {
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    scope: String,
+    expires_at: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    p: Persisted,
+    pending: HashMap<String, Pending>,
+    codes: HashMap<String, CodeRec>,
+}
+
+pub struct Store {
+    inner: Mutex<Inner>,
+    path: Option<PathBuf>,
+    pub access_ttl: u64,
+    pub refresh_ttl: u64,
+    pub max_clients: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub token_type: &'static str,
+    pub expires_in: u64,
+    pub refresh_token: String,
+    pub scope: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GrantError {
+    InvalidGrant(&'static str),
+    InvalidClient,
+}
+
+const CODE_TTL: u64 = 60;
+const PENDING_TTL: u64 = 600;
+
+impl Store {
+    pub fn open(
+        path: Option<PathBuf>,
+        access_ttl: u64,
+        refresh_ttl: u64,
+        max_clients: usize,
+    ) -> anyhow::Result<Self> {
+        let p = match &path {
+            Some(p) if p.exists() => {
+                crate::util::check_private_file(p)?;
+                serde_json::from_str(&std::fs::read_to_string(p)?)?
+            }
+            _ => Persisted::default(),
+        };
+        Ok(Self {
+            inner: Mutex::new(Inner {
+                p,
+                ..Default::default()
+            }),
+            path,
+            access_ttl,
+            refresh_ttl,
+            max_clients,
+        })
+    }
+
+    fn save(&self, inner: &mut Inner) {
+        let now = now_secs();
+        inner.p.access.retain(|_, a| a.expires_at > now);
+        inner.p.refresh.retain(|_, r| r.expires_at > now);
+        if let Some(path) = &self.path {
+            match serde_json::to_vec_pretty(&inner.p) {
+                Ok(data) => {
+                    if let Err(e) = crate::util::write_private_atomic(path, &data) {
+                        tracing::error!("saving OAuth state: {e}");
+                    }
+                }
+                Err(e) => tracing::error!("serializing OAuth state: {e}"),
+            }
+        }
+    }
+
+    pub fn register(
+        &self,
+        client_name: Option<String>,
+        redirect_uris: Vec<String>,
+    ) -> Result<Client, &'static str> {
+        let mut g = self.inner.lock().unwrap();
+        if g.p.clients.len() >= self.max_clients {
+            // Evict the oldest client that has no live tokens.
+            let live: std::collections::HashSet<String> =
+                g.p.refresh
+                    .values()
+                    .map(|r| r.client_id.clone())
+                    .chain(g.p.access.values().map(|a| a.client_id.clone()))
+                    .collect();
+            let victim =
+                g.p.clients
+                    .values()
+                    .filter(|c| !live.contains(&c.client_id))
+                    .min_by_key(|c| c.created_at)
+                    .map(|c| c.client_id.clone());
+            match victim {
+                Some(v) => {
+                    g.p.clients.remove(&v);
+                }
+                None => return Err("too many registered clients"),
+            }
+        }
+        let client = Client {
+            client_id: format!("wb_{}", random_token(18)),
+            client_name: client_name.map(|n| n.chars().take(100).collect()),
+            redirect_uris,
+            created_at: now_secs(),
+        };
+        g.p.clients.insert(client.client_id.clone(), client.clone());
+        self.save(&mut g);
+        Ok(client)
+    }
+
+    pub fn client(&self, client_id: &str) -> Option<Client> {
+        self.inner.lock().unwrap().p.clients.get(client_id).cloned()
+    }
+
+    pub fn create_pending(&self, p: Pending) -> String {
+        let mut g = self.inner.lock().unwrap();
+        let now = now_secs();
+        g.pending.retain(|_, v| now - v.created < PENDING_TTL);
+        if g.pending.len() > 100 {
+            g.pending.clear();
+        }
+        let id = random_token(24);
+        g.pending.insert(id.clone(), p);
+        id
+    }
+
+    pub fn pending(&self, id: &str) -> Option<Pending> {
+        let g = self.inner.lock().unwrap();
+        g.pending
+            .get(id)
+            .filter(|p| now_secs() - p.created < PENDING_TTL)
+            .cloned()
+    }
+
+    pub fn take_pending(&self, id: &str) -> Option<Pending> {
+        let mut g = self.inner.lock().unwrap();
+        g.pending
+            .remove(id)
+            .filter(|p| now_secs() - p.created < PENDING_TTL)
+    }
+
+    pub fn issue_code(&self, p: &Pending) -> String {
+        let code = random_token(32);
+        let mut g = self.inner.lock().unwrap();
+        let now = now_secs();
+        g.codes.retain(|_, c| c.expires_at > now);
+        g.codes.insert(
+            sha256_b64(&code),
+            CodeRec {
+                client_id: p.client_id.clone(),
+                redirect_uri: p.redirect_uri.clone(),
+                code_challenge: p.code_challenge.clone(),
+                scope: p.scope.clone(),
+                expires_at: now + CODE_TTL,
+            },
+        );
+        code
+    }
+
+    fn mint(&self, g: &mut Inner, client_id: &str, family: &str, scope: &str) -> TokenResponse {
+        let now = now_secs();
+        let access = random_token(32);
+        let refresh = random_token(32);
+        g.p.access.insert(
+            sha256_b64(&access),
+            AccessRec {
+                client_id: client_id.into(),
+                family: family.into(),
+                scope: scope.into(),
+                expires_at: now + self.access_ttl,
+            },
+        );
+        g.p.refresh.insert(
+            sha256_b64(&refresh),
+            RefreshRec {
+                client_id: client_id.into(),
+                family: family.into(),
+                scope: scope.into(),
+                expires_at: now + self.refresh_ttl,
+                used: false,
+            },
+        );
+        TokenResponse {
+            access_token: access,
+            token_type: "Bearer",
+            expires_in: self.access_ttl,
+            refresh_token: refresh,
+            scope: scope.into(),
+        }
+    }
+
+    pub fn exchange_code(
+        &self,
+        code: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        verifier: &str,
+    ) -> Result<TokenResponse, GrantError> {
+        let mut g = self.inner.lock().unwrap();
+        // Single use: removed whether or not the rest succeeds.
+        let rec = g
+            .codes
+            .remove(&sha256_b64(code))
+            .ok_or(GrantError::InvalidGrant("unknown or used code"))?;
+        if rec.expires_at <= now_secs() {
+            return Err(GrantError::InvalidGrant("code expired"));
+        }
+        if !g.p.clients.contains_key(client_id) {
+            return Err(GrantError::InvalidClient);
+        }
+        if rec.client_id != client_id {
+            return Err(GrantError::InvalidGrant(
+                "code was issued to another client",
+            ));
+        }
+        if rec.redirect_uri != redirect_uri {
+            return Err(GrantError::InvalidGrant("redirect_uri mismatch"));
+        }
+        let vlen = verifier.len();
+        if !(43..=128).contains(&vlen)
+            || !verifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        {
+            return Err(GrantError::InvalidGrant("malformed code_verifier"));
+        }
+        if !crate::util::ct_eq(&sha256_b64(verifier), &rec.code_challenge) {
+            return Err(GrantError::InvalidGrant("PKCE verification failed"));
+        }
+        let family = random_token(12);
+        let resp = self.mint(&mut g, client_id, &family, &rec.scope);
+        self.save(&mut g);
+        Ok(resp)
+    }
+
+    /// Rotating refresh tokens with reuse detection: presenting an already-used
+    /// refresh token revokes its whole family (all access + refresh tokens).
+    pub fn refresh(
+        &self,
+        refresh_token: &str,
+        client_id: &str,
+    ) -> Result<TokenResponse, GrantError> {
+        let mut g = self.inner.lock().unwrap();
+        let h = sha256_b64(refresh_token);
+        let rec =
+            g.p.refresh
+                .get(&h)
+                .cloned()
+                .ok_or(GrantError::InvalidGrant("unknown refresh token"))?;
+        if rec.client_id != client_id {
+            return Err(GrantError::InvalidGrant(
+                "refresh token was issued to another client",
+            ));
+        }
+        if rec.used {
+            let fam = rec.family.clone();
+            g.p.refresh.retain(|_, r| r.family != fam);
+            g.p.access.retain(|_, a| a.family != fam);
+            self.save(&mut g);
+            tracing::warn!(client_id, "refresh token reuse detected; family revoked");
+            return Err(GrantError::InvalidGrant("refresh token reuse detected"));
+        }
+        if rec.expires_at <= now_secs() {
+            return Err(GrantError::InvalidGrant("refresh token expired"));
+        }
+        g.p.refresh.get_mut(&h).unwrap().used = true;
+        // Old access tokens of this family are retired on rotation.
+        let fam = rec.family.clone();
+        g.p.access.retain(|_, a| a.family != fam);
+        let resp = self.mint(&mut g, client_id, &rec.family, &rec.scope);
+        self.save(&mut g);
+        Ok(resp)
+    }
+
+    pub fn validate_access(&self, token: &str) -> Option<AccessRec> {
+        let g = self.inner.lock().unwrap();
+        let rec = g.p.access.get(&sha256_b64(token))?;
+        if rec.expires_at <= now_secs() || !g.p.clients.contains_key(&rec.client_id) {
+            return None;
+        }
+        Some(rec.clone())
+    }
+
+    pub fn revoke_all(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.p.access.clear();
+        g.p.refresh.clear();
+        g.codes.clear();
+        g.pending.clear();
+        self.save(&mut g);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flow(s: &Store) -> (String, TokenResponse) {
+        let c = s
+            .register(
+                Some("Claude".into()),
+                vec!["https://claude.ai/api/mcp/auth_callback".into()],
+            )
+            .unwrap();
+        let verifier = "a".repeat(50);
+        let p = Pending {
+            client_id: c.client_id.clone(),
+            redirect_uri: c.redirect_uris[0].clone(),
+            state: None,
+            code_challenge: sha256_b64(&verifier),
+            scope: "mcp".into(),
+            created: now_secs(),
+        };
+        let code = s.issue_code(&p);
+        let t = s
+            .exchange_code(&code, &c.client_id, &c.redirect_uris[0], &verifier)
+            .unwrap();
+        // code is single use
+        assert!(s
+            .exchange_code(&code, &c.client_id, &c.redirect_uris[0], &verifier)
+            .is_err());
+        (c.client_id, t)
+    }
+
+    #[test]
+    fn pkce_mismatch_rejected() {
+        let s = Store::open(None, 3600, 3600, 5).unwrap();
+        let c = s
+            .register(None, vec!["https://claude.ai/api/mcp/auth_callback".into()])
+            .unwrap();
+        let p = Pending {
+            client_id: c.client_id.clone(),
+            redirect_uri: c.redirect_uris[0].clone(),
+            state: None,
+            code_challenge: sha256_b64(&"b".repeat(50)),
+            scope: "mcp".into(),
+            created: now_secs(),
+        };
+        let code = s.issue_code(&p);
+        assert_eq!(
+            s.exchange_code(&code, &c.client_id, &c.redirect_uris[0], &"a".repeat(50))
+                .unwrap_err(),
+            GrantError::InvalidGrant("PKCE verification failed")
+        );
+    }
+
+    #[test]
+    fn refresh_rotation_and_reuse_detection() {
+        let s = Store::open(None, 3600, 3600, 5).unwrap();
+        let (cid, t1) = flow(&s);
+        assert!(s.validate_access(&t1.access_token).is_some());
+        let t2 = s.refresh(&t1.refresh_token, &cid).unwrap();
+        assert!(
+            s.validate_access(&t1.access_token).is_none(),
+            "old access retired"
+        );
+        assert!(s.validate_access(&t2.access_token).is_some());
+        // Replaying the first refresh token kills the family.
+        assert!(s.refresh(&t1.refresh_token, &cid).is_err());
+        assert!(s.validate_access(&t2.access_token).is_none());
+        assert!(s.refresh(&t2.refresh_token, &cid).is_err());
+    }
+
+    #[test]
+    fn persisted_hashes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let s = Store::open(Some(path.clone()), 3600, 3600, 5).unwrap();
+        let (_, t) = flow(&s);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&t.access_token));
+        assert!(!text.contains(&t.refresh_token));
+        let s2 = Store::open(Some(path), 3600, 3600, 5).unwrap();
+        assert!(s2.validate_access(&t.access_token).is_some());
+    }
+
+    #[test]
+    fn revoke_all_works() {
+        let s = Store::open(None, 3600, 3600, 5).unwrap();
+        let (_, t) = flow(&s);
+        s.revoke_all();
+        assert!(s.validate_access(&t.access_token).is_none());
+    }
+}

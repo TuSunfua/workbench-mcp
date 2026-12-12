@@ -1,0 +1,419 @@
+//! File tools: list_dir, read_file, find_files, edit_file, write_file.
+//! All outputs are compact plain text designed to spend few tokens.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+
+use globset::GlobBuilder;
+use ignore::WalkBuilder;
+use serde::Deserialize;
+
+use super::{ToolError, ToolResult};
+use crate::policy::path::{Intent, PathGuard};
+use crate::server::AppState;
+use crate::util::{clip_line, human_size};
+
+const MAX_LINE_CHARS: usize = 2000;
+
+fn d_dot() -> String {
+    ".".into()
+}
+
+#[derive(Deserialize)]
+pub struct ListArgs {
+    #[serde(default = "d_dot")]
+    path: String,
+    #[serde(default)]
+    depth: Option<usize>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
+    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+    if !r.abs.is_dir() {
+        return Err(ToolError::msg("not a directory"));
+    }
+    let depth = a.depth.unwrap_or(2).clamp(1, 8);
+    let max = a.max_entries.unwrap_or(300).clamp(1, 5000);
+    let mut out = format!("{}/\n", r.display(&app.guard));
+    let mut shown = 0usize;
+    let mut total = 0usize;
+    let walker = WalkBuilder::new(&r.abs)
+        .max_depth(Some(depth))
+        .hidden(!a.hidden)
+        .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .build();
+    for entry in walker.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let p = entry.path();
+        if !app.guard.allowed_abs(p) {
+            continue;
+        }
+        total += 1;
+        if shown >= max {
+            continue;
+        }
+        shown += 1;
+        let indent = "  ".repeat(entry.depth() - 1);
+        let name = entry.file_name().to_string_lossy();
+        let ft = entry.file_type();
+        if entry.path_is_symlink() {
+            out.push_str(&format!("{indent}  {name} -> (symlink)\n"));
+        } else if ft.map(|t| t.is_dir()).unwrap_or(false) {
+            out.push_str(&format!("{indent}  {name}/\n"));
+        } else {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push_str(&format!("{indent}  {name} {}\n", human_size(size)));
+        }
+    }
+    if total > shown {
+        out.push_str(&format!(
+            "[{shown} of {total} entries shown; narrow `path` or lower `depth`]\n"
+        ));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct ReadArgs {
+    path: String,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default = "d_true")]
+    line_numbers: bool,
+}
+
+fn d_true() -> bool {
+    true
+}
+
+pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
+    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+    let meta = std::fs::metadata(&r.abs).map_err(ToolError::io)?;
+    if meta.is_dir() {
+        return Err(ToolError::msg("is a directory; use list_dir"));
+    }
+    let lim = &app.cfg.limits;
+    let offset = a.offset.unwrap_or(1).max(1);
+    let limit = a
+        .limit
+        .unwrap_or(lim.default_read_lines)
+        .clamp(1, lim.max_read_lines);
+    let mut f = std::fs::File::open(&r.abs).map_err(ToolError::io)?;
+    let mut head = [0u8; 8192];
+    let n = f.read(&mut head).map_err(ToolError::io)?;
+    if head[..n].contains(&0) {
+        return Err(ToolError::msg(format!(
+            "binary file ({}), not shown",
+            human_size(meta.len())
+        )));
+    }
+    let f = std::fs::File::open(&r.abs).map_err(ToolError::io)?;
+    let reader = BufReader::new(f);
+    let mut body = String::new();
+    let mut line_no = 0usize;
+    let mut last_shown = 0usize;
+    let mut more = false;
+    let budget = lim.max_output_chars.saturating_sub(200);
+    let mut bytes_read: u64 = 0;
+    for line in reader.split(b'\n') {
+        let line = line.map_err(ToolError::io)?;
+        line_no += 1;
+        bytes_read += line.len() as u64 + 1;
+        if line_no < offset {
+            continue;
+        }
+        if line_no >= offset + limit || body.len() >= budget {
+            more = true;
+            // Count the rest only for reasonably sized files.
+            if meta.len() > lim.max_file_bytes || bytes_read > lim.max_file_bytes {
+                break;
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.strip_suffix('\r').unwrap_or(&text);
+        let text = clip_line(text, MAX_LINE_CHARS);
+        if a.line_numbers {
+            body.push_str(&format!("{line_no}|{text}\n"));
+        } else {
+            body.push_str(&text);
+            body.push('\n');
+        }
+        last_shown = line_no;
+    }
+    let total = if more && (meta.len() > lim.max_file_bytes) {
+        format!(">{line_no}")
+    } else {
+        line_no.to_string()
+    };
+    if last_shown == 0 {
+        return Ok(format!(
+            "{} has {} lines; offset {} is past the end",
+            r.display(&app.guard),
+            total,
+            offset
+        ));
+    }
+    let mut out = format!(
+        "{} lines {}-{} of {}\n",
+        r.display(&app.guard),
+        offset,
+        last_shown,
+        total
+    );
+    out.push_str(&body);
+    if more {
+        out.push_str(&format!("[more: offset={}]\n", last_shown + 1));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct FindArgs {
+    glob: String,
+    #[serde(default = "d_dot")]
+    path: String,
+    #[serde(default)]
+    max_results: Option<usize>,
+    #[serde(default)]
+    hidden: bool,
+}
+
+pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
+    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+    let glob = GlobBuilder::new(&a.glob)
+        .literal_separator(false)
+        .build()
+        .map_err(|e| ToolError::msg(format!("bad glob: {e}")))?
+        .compile_matcher();
+    let max = a.max_results.unwrap_or(200).clamp(1, 5000);
+    let mut out = String::new();
+    let mut n = 0usize;
+    let mut more = false;
+    for entry in WalkBuilder::new(&r.abs)
+        .hidden(!a.hidden)
+        .follow_links(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .build()
+        .flatten()
+    {
+        let p = entry.path();
+        let Ok(rel) = p.strip_prefix(&r.abs) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() || !glob.is_match(rel) {
+            continue;
+        }
+        if !app.guard.allowed_abs(p) {
+            continue;
+        }
+        if n >= max {
+            more = true;
+            break;
+        }
+        n += 1;
+        out.push_str(&app.guard.display_abs(p));
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            out.push('/');
+        }
+        out.push('\n');
+    }
+    if n == 0 {
+        return Ok("no matches".into());
+    }
+    if more {
+        out.push_str(&format!("[stopped at {max} results]\n"));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct Edit {
+    old_string: String,
+    new_string: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+#[derive(Deserialize)]
+pub struct EditArgs {
+    path: String,
+    edits: Vec<Edit>,
+}
+
+pub fn edit_file(app: &AppState, a: EditArgs) -> ToolResult {
+    if a.edits.is_empty() {
+        return Err(ToolError::msg("edits is empty"));
+    }
+    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+    let meta = std::fs::metadata(&r.abs).map_err(ToolError::io)?;
+    if !meta.is_file() {
+        return Err(ToolError::msg("not a regular file"));
+    }
+    if meta.len() as usize > app.cfg.limits.max_write_bytes * 2 {
+        return Err(ToolError::msg("file too large to edit"));
+    }
+    let original =
+        std::fs::read_to_string(&r.abs).map_err(|_| ToolError::msg("file is not valid UTF-8"))?;
+    let crlf = original.contains("\r\n");
+    let mut text = original.clone();
+    let mut replaced = 0usize;
+    for (i, e) in a.edits.iter().enumerate() {
+        if e.old_string.is_empty() {
+            return Err(ToolError::msg(format!(
+                "edit {}: old_string is empty",
+                i + 1
+            )));
+        }
+        let (mut old, mut new) = (e.old_string.clone(), e.new_string.clone());
+        let mut count = text.matches(&old).count();
+        if count == 0 && crlf && !old.contains("\r\n") {
+            old = old.replace('\n', "\r\n");
+            new = new.replace('\n', "\r\n");
+            count = text.matches(&old).count();
+        }
+        match count {
+            0 => {
+                return Err(ToolError::msg(format!(
+                    "edit {}: old_string not found (no changes written). Re-read the file and copy the text exactly.",
+                    i + 1
+                )))
+            }
+            n if n > 1 && !e.replace_all => {
+                return Err(ToolError::msg(format!(
+                    "edit {}: old_string matches {n} times; add surrounding context or set replace_all (no changes written)",
+                    i + 1
+                )))
+            }
+            n => {
+                text = if e.replace_all {
+                    text.replace(&old, &new)
+                } else {
+                    text.replacen(&old, &new, 1)
+                };
+                replaced += n;
+            }
+        }
+    }
+    if text.len() > app.cfg.limits.max_write_bytes {
+        return Err(ToolError::msg("result exceeds max_write_bytes"));
+    }
+    write_atomic(&r.abs, text.as_bytes(), Some(&meta))?;
+    let (before, after) = (original.lines().count(), text.lines().count());
+    Ok(format!(
+        "edited {}: {} edit(s), {} replacement(s), lines {} -> {}",
+        r.display(&app.guard),
+        a.edits.len(),
+        replaced,
+        before,
+        after
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct WriteArgs {
+    path: String,
+    content: String,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+pub fn write_file(app: &AppState, a: WriteArgs) -> ToolResult {
+    if a.content.len() > app.cfg.limits.max_write_bytes {
+        return Err(ToolError::msg("content exceeds max_write_bytes"));
+    }
+    let r = app.guard.resolve(&a.path, Intent::Create)?;
+    let existing = std::fs::symlink_metadata(&r.abs).ok();
+    if let Some(m) = &existing {
+        if !m.is_file() {
+            return Err(ToolError::msg("target exists and is not a regular file"));
+        }
+        if !a.overwrite {
+            return Err(ToolError::msg(
+                "file exists; use edit_file for changes or set overwrite=true",
+            ));
+        }
+    }
+    if let Some(parent) = r.abs.parent() {
+        std::fs::create_dir_all(parent).map_err(ToolError::io)?;
+        // Re-check after creating directories (a racing symlink would show up here).
+        let canon = std::fs::canonicalize(parent).map_err(ToolError::io)?;
+        if !app
+            .guard
+            .allowed_abs(&canon.join(r.abs.file_name().unwrap_or_default()))
+        {
+            return Err(ToolError::msg("path is outside the workspace roots"));
+        }
+    }
+    write_atomic(&r.abs, a.content.as_bytes(), existing.as_ref())?;
+    Ok(format!(
+        "{} {} ({} lines, {})",
+        if existing.is_some() {
+            "overwrote"
+        } else {
+            "created"
+        },
+        r.display(&app.guard),
+        a.content.lines().count(),
+        human_size(a.content.len() as u64)
+    ))
+}
+
+fn write_atomic(
+    path: &Path,
+    data: &[u8],
+    meta: Option<&std::fs::Metadata>,
+) -> Result<(), ToolError> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = path.parent().ok_or_else(|| ToolError::msg("bad path"))?;
+    let tmp = dir.join(format!(
+        ".{}.wbtmp{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
+        crate::util::random_token(6)
+    ));
+    let mode = meta
+        .map(|m| m.permissions().mode() & 0o7777)
+        .unwrap_or(0o644);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.map_err(ToolError::io)
+}
+
+/// Used by search: is `p` a readable, non-binary, not-too-big regular file?
+pub fn read_text_for_search(guard: &PathGuard, p: &Path, max: u64) -> Option<String> {
+    if !guard.allowed_abs(p) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    let data = std::fs::read(p).ok()?;
+    if data[..data.len().min(8192)].contains(&0) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&data).into_owned())
+}

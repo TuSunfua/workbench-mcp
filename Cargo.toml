@@ -1,0 +1,42 @@
+[package]
+name = "workbench-mcp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Secure, token-efficient remote MCP server that lets Claude work on code on your own machine"
+publish = false
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+axum = "0.8"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+globset = "0.4"
+hmac = "0.12"
+ignore = "0.4"
+libc = "0.2"
+rand = "0.8"
+regex = "1"
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

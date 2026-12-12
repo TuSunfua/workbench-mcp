@@ -1,0 +1,87 @@
+# workbench-mcp — full example. Copy to ~/.config/workbench-mcp/config.toml
+# (or run `workbench-mcp init --public-url ... --workspace ...` to generate one).
+# Nothing secret goes in this file; the password hash and TOTP secret live in
+# <data_dir>/auth.toml (mode 600), created by `workbench-mcp init`.
+
+[server]
+bind = "127.0.0.1:8787"                 # loopback only; cloudflared connects locally
+public_url = "https://mcp.example.com"  # the hostname your Cloudflare Tunnel serves
+data_dir = "~/.local/share/workbench-mcp"
+mode = "read_only"                      # or "read_write"
+# allow_non_loopback = false            # only for Docker setups that need it
+# allowed_origins = []
+
+# Every file operation is confined to these roots. Relative paths use the first;
+# other roots are addressed as "@name/path".
+[[workspace]]
+name = "code"
+path = "~/code"
+
+# [[workspace]]
+# name = "ctu"
+# path = "~/work/ct-universe"
+
+[limits]
+max_output_chars = 24000       # hard cap per tool result (token budget)
+default_read_lines = 400
+max_read_lines = 2000
+max_file_bytes = 4194304       # files above this are not read/searched
+max_write_bytes = 2097152
+request_body_bytes = 4194304
+tool_calls_per_minute = 240
+command_timeout_secs = 120
+max_command_timeout_secs = 900
+max_concurrent_commands = 4
+capture_bytes = 8388608        # per stream, kept in memory for read_output
+output_store_entries = 32
+
+[deny]
+# The built-in list (.env*, .git/, .ssh/, keys, *.pem, *.tfstate, credentials…)
+# stays active. Add your own globs here:
+extra = ["**/secrets/**", "**/*.sqlite"]
+
+[oauth]
+allowed_redirect_uris = ["https://claude.ai/api/mcp/auth_callback"]
+allow_loopback_redirects = false   # true to also allow Claude Code (http://localhost:*/callback)
+access_token_ttl_secs = 3600
+refresh_token_ttl_secs = 2592000   # 30 days
+max_clients = 20
+registrations_per_hour = 20
+max_login_failures = 5             # per 15 minutes, then the consent form locks
+
+# ---- Command allowlist -------------------------------------------------
+# No shell is ever used. The child gets a clean environment (PATH, HOME, LANG
+# plus what you list), stdin closed, its own process group, a timeout, and
+# output caps. Arguments that look like paths must stay inside a workspace.
+# WARNING: build tools (cargo, npm, make, python, go test…) run project code
+# with your user's rights. See README "Threat model".
+
+[[command]]
+program = "git"
+read_only = true
+subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog"]
+deny_args = ["--output", "--ext-diff", "--textconv", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-index"]
+
+[[command]]
+program = "git"
+read_only = false
+subcommands = ["add", "commit", "restore", "switch", "checkout", "stash", "branch", "mv", "rm"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-verify"]
+
+# [[command]]
+# program = "cargo"
+# subcommands = ["check", "build", "test", "clippy", "fmt", "tree", "metadata"]
+# deny_args = ["--config", "-Z"]
+# pass_env = ["RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN"]
+# timeout_secs = 600
+
+# [[command]]
+# program = "npm"
+# subcommands = ["test", "run", "ci", "ls"]
+# timeout_secs = 600
+
+# [[command]]
+# program = "docker"
+# read_only = true
+# subcommands = ["ps", "logs", "images"]
+# deny_args = ["-H", "--host", "--context"]

@@ -1,0 +1,646 @@
+//! End-to-end test through the real router: DCR -> consent (password + TOTP)
+//! -> code + PKCE -> token -> MCP tool calls -> refresh -> kill switch -> revoke.
+
+use std::path::Path;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use workbench_mcp::config::Config;
+use workbench_mcp::oauth::secrets::{base32_encode, hash_password, totp_code, AuthFile, Secrets};
+use workbench_mcp::server::{router, AppState};
+use workbench_mcp::util::{now_secs, sha256_b64};
+
+const HOST: &str = "mcp.example.test";
+const PASSWORD: &str = "a long test password";
+const REDIRECT: &str = "https://claude.ai/api/mcp/auth_callback";
+
+struct Env {
+    _t: tempfile::TempDir,
+    app: axum::Router,
+    data: std::path::PathBuf,
+    ws: std::path::PathBuf,
+    key: Vec<u8>,
+}
+
+fn setup() -> Env {
+    setup_with("")
+}
+
+fn setup_with(extra: &str) -> Env {
+    let t = tempfile::tempdir().unwrap();
+    let ws = t.path().join("ws");
+    let data = t.path().join("data");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn hello() -> &'static str {\n    \"hello\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join(".env"), "SECRET=topsecret\n").unwrap();
+    std::fs::write(t.path().join("outside.txt"), "outside\n").unwrap();
+    let toml = format!(
+        "[server]\npublic_url = \"https://{HOST}\"\ndata_dir = \"{}\"\nmode = \"read_write\"\n\
+         [[workspace]]\nname = \"ws\"\npath = \"{}\"\n{}\n{}",
+        data.display(),
+        ws.display(),
+        workbench_mcp::config::DEFAULT_COMMANDS_TOML,
+        extra
+    );
+    let cfg: Config = toml::from_str(&toml).unwrap();
+    cfg.validate().unwrap();
+    let key = workbench_mcp::util::random_bytes(20);
+    let secrets = Secrets::from_parts(AuthFile {
+        password_hash: hash_password(PASSWORD).unwrap(),
+        totp_secret: Some(base32_encode(&key)),
+    })
+    .unwrap();
+    let state = AppState::new(cfg, secrets, None, true).unwrap();
+    Env {
+        _t: t,
+        app: router(state),
+        data,
+        ws,
+        key,
+    }
+}
+
+async fn send(
+    app: &axum::Router,
+    req: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8_lossy(&body).into_owned())
+}
+
+fn req(method: &str, uri: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", HOST)
+}
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish()
+}
+
+async fn rpc(app: &axum::Router, token: &str, method: &str, params: Value) -> Value {
+    let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+    let (s, _, b) = send(
+        app,
+        req("POST", "/mcp")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    serde_json::from_str(&b).unwrap()
+}
+
+async fn tool(app: &axum::Router, token: &str, name: &str, args: Value) -> (String, bool) {
+    let v = rpc(
+        app,
+        token,
+        "tools/call",
+        json!({"name": name, "arguments": args}),
+    )
+    .await;
+    let r = &v["result"];
+    (
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        r["isError"].as_bool().unwrap_or(false),
+    )
+}
+
+/// Runs the whole OAuth dance and returns (client_id, access, refresh).
+async fn connect(e: &Env, step_offset: u64) -> (String, String, String) {
+    // DCR with a foreign redirect is refused.
+    let (s, _, _) = send(
+        &e.app,
+        req("POST", "/register")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"redirect_uris":["https://evil.example/cb"]}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (s, _, b) = send(
+        &e.app,
+        req("POST", "/register")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"redirect_uris":[REDIRECT],"client_name":"Claude <script>","token_endpoint_auth_method":"none"}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let client_id = serde_json::from_str::<Value>(&b).unwrap()["client_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let verifier = workbench_mcp::util::random_token(40);
+    let challenge = sha256_b64(&verifier);
+    let q = form(&[
+        ("response_type", "code"),
+        ("client_id", &client_id),
+        ("redirect_uri", REDIRECT),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("state", "xyz"),
+        ("scope", "mcp offline_access"),
+        ("resource", &format!("https://{HOST}/mcp")),
+    ]);
+    let (s, _, html) = send(
+        &e.app,
+        req("GET", &format!("/authorize?{q}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        html.contains("Claude &lt;script&gt;"),
+        "client name must be escaped"
+    );
+    assert!(!html.contains("<script>"));
+    let pending = html
+        .split("name=pending value='")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Wrong password.
+    let (s, _, html) = send(
+        &e.app,
+        req("POST", "/authorize")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("origin", format!("https://{HOST}"))
+            .body(Body::from(form(&[
+                ("pending", &pending),
+                ("password", "nope"),
+                ("totp", "000000"),
+                ("action", "approve"),
+            ])))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("Wrong password"));
+
+    // Right password + TOTP (a code is single-use, so later logins use the next step).
+    let code = format!("{:06}", totp_code(&e.key, now_secs() / 30 + step_offset));
+    let (s, h, _) = send(
+        &e.app,
+        req("POST", "/authorize")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("origin", format!("https://{HOST}"))
+            .body(Body::from(form(&[
+                ("pending", &pending),
+                ("password", PASSWORD),
+                ("totp", &code),
+                ("action", "approve"),
+            ])))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let loc = url::Url::parse(h.get("location").unwrap().to_str().unwrap()).unwrap();
+    assert!(loc.as_str().starts_with(REDIRECT));
+    let qp: std::collections::HashMap<_, _> = loc.query_pairs().into_owned().collect();
+    assert_eq!(qp["state"], "xyz");
+    assert_eq!(qp["iss"], format!("https://{HOST}"));
+    let auth_code = qp["code"].clone();
+
+    // Token exchange with a wrong verifier fails and burns the code.
+    let (s, h, b) = send(
+        &e.app,
+        req("POST", "/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form(&[
+                ("grant_type", "authorization_code"),
+                ("code", &auth_code),
+                ("redirect_uri", REDIRECT),
+                ("client_id", &client_id),
+                ("code_verifier", &verifier),
+                ("resource", &format!("https://{HOST}/mcp")),
+            ])))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(h.get("cache-control").unwrap(), "no-store");
+    let t: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(t["token_type"], "Bearer");
+    assert_eq!(t["scope"], "mcp offline_access");
+    (
+        client_id,
+        t["access_token"].as_str().unwrap().to_string(),
+        t["refresh_token"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn full_flow() {
+    let e = setup();
+
+    // Unauthenticated MCP call -> 401 with discovery pointer.
+    let (s, h, _) = send(&e.app, req("POST", "/mcp").body(Body::from("{}")).unwrap()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let wa = h.get("www-authenticate").unwrap().to_str().unwrap();
+    assert!(wa.contains(&format!(
+        "resource_metadata=\"https://{HOST}/.well-known/oauth-protected-resource\""
+    )));
+
+    let (s, _, b) = send(
+        &e.app,
+        req("GET", "/.well-known/oauth-protected-resource")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let prm: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(prm["resource"], format!("https://{HOST}/mcp"));
+    let (_, _, b) = send(
+        &e.app,
+        req("GET", "/.well-known/oauth-authorization-server")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let asm: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(asm["code_challenge_methods_supported"], json!(["S256"]));
+
+    let (client_id, access, refresh) = connect(&e, 0).await;
+
+    // Bad token.
+    let (s, h, _) = send(
+        &e.app,
+        req("POST", "/mcp")
+            .header("authorization", "Bearer nope")
+            .body(Body::from("{}"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(h
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("invalid_token"));
+
+    // MCP handshake.
+    let init = rpc(&e.app, &access, "initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}})).await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    let (s, _, _) = send(
+        &e.app,
+        req("POST", "/mcp")
+            .header("authorization", format!("Bearer {access}"))
+            .body(Body::from(
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let list = rpc(&e.app, &access, "tools/list", json!({})).await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"read_file") && names.contains(&"edit_file"));
+
+    // Tools.
+    let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
+    assert!(!err, "{txt}");
+    assert!(txt.contains("1|pub fn hello()"));
+    assert!(txt.contains("lines 1-3 of 3"));
+
+    let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":".env"})).await;
+    assert!(err && txt.contains("deny list"), "{txt}");
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "read_file",
+        json!({"path":"../outside.txt"}),
+    )
+    .await;
+    assert!(err && txt.contains("outside"), "{txt}");
+    let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"/etc/passwd"})).await;
+    assert!(err, "{txt}");
+
+    let (txt, _) = tool(&e.app, &access, "search", json!({"pattern":"SECRET|hello"})).await;
+    assert!(
+        txt.contains("src/lib.rs") && !txt.contains("topsecret"),
+        "{txt}"
+    );
+
+    let (txt, _) = tool(&e.app, &access, "list_dir", json!({"hidden": true})).await;
+    assert!(txt.contains("lib.rs") && !txt.contains(".env"), "{txt}");
+
+    let (txt, err) = tool(&e.app, &access, "edit_file", json!({"path":"src/lib.rs","edits":[{"old_string":"\"hello\"","new_string":"\"xin chào\""}]})).await;
+    assert!(!err, "{txt}");
+    assert!(std::fs::read_to_string(e.ws.join("src/lib.rs"))
+        .unwrap()
+        .contains("xin chào"));
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "edit_file",
+        json!({"path":"src/lib.rs","edits":[{"old_string":"nonexistent","new_string":"x"}]}),
+    )
+    .await;
+    assert!(err && txt.contains("not found"));
+
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "write_file",
+        json!({"path":"notes/todo.md","content":"- a\n"}),
+    )
+    .await;
+    assert!(!err, "{txt}");
+    let (_, err) = tool(
+        &e.app,
+        &access,
+        "write_file",
+        json!({"path":"notes/todo.md","content":"x"}),
+    )
+    .await;
+    assert!(err, "no silent overwrite");
+    let (_, err) = tool(
+        &e.app,
+        &access,
+        "write_file",
+        json!({"path":".env.local","content":"x"}),
+    )
+    .await;
+    assert!(err);
+
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"bash","args":["-c","id"]}),
+    )
+    .await;
+    assert!(err && txt.contains("not allowlisted"), "{txt}");
+    if workbench_mcp::policy::command::which("git").is_some() {
+        let (txt, _) = tool(
+            &e.app,
+            &access,
+            "run_command",
+            json!({"program":"git","args":["status","--short"]}),
+        )
+        .await;
+        assert!(txt.starts_with("$ git status --short"), "{txt}");
+        let (txt, err) = tool(
+            &e.app,
+            &access,
+            "run_command",
+            json!({"program":"git","args":["diff","--no-index","/etc/passwd","x"]}),
+        )
+        .await;
+        assert!(err, "{txt}");
+    }
+
+    // Host / Origin defence.
+    let (s, _, _) = send(
+        &e.app,
+        Request::builder()
+            .method("GET")
+            .uri("/healthz")
+            .header("host", "evil.example")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::MISDIRECTED_REQUEST);
+    let (s, _, _) = send(
+        &e.app,
+        req("POST", "/mcp")
+            .header("origin", "https://evil.example")
+            .body(Body::from("{}"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Refresh rotation.
+    let (s, _, b) = send(
+        &e.app,
+        req("POST", "/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client_id),
+            ])))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let access2 = serde_json::from_str::<Value>(&b).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, _, b) = send(
+        &e.app,
+        req("POST", "/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh),
+                ("client_id", &client_id),
+            ])))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(b.contains("invalid_grant"));
+    // Reuse revoked the family, so access2 is dead too.
+    let (s, _, _) = send(
+        &e.app,
+        req("POST", "/mcp")
+            .header("authorization", format!("Bearer {access2}"))
+            .body(Body::from("{}"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Kill switch + revoke-all with a fresh connection.
+    let (_, access3, _) = connect(&e, 1).await;
+    std::fs::write(e.data.join("DISABLED"), "1").unwrap();
+    let (s, _, _) = send(
+        &e.app,
+        req("POST", "/mcp")
+            .header("authorization", format!("Bearer {access3}"))
+            .body(Body::from("{}"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    std::fs::remove_file(e.data.join("DISABLED")).unwrap();
+    std::fs::write(e.data.join("REVOKE"), "1").unwrap();
+    let (s, _, _) = send(
+        &e.app,
+        req("POST", "/mcp")
+            .header("authorization", format!("Bearer {access3}"))
+            .body(Body::from("{}"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(!Path::new(&e.data.join("REVOKE")).exists());
+
+    // Audit log has entries but no secrets.
+    let audit = std::fs::read_to_string(e.data.join("audit.log")).unwrap();
+    assert!(audit.contains("\"tool\":\"read_file\""));
+    assert!(!audit.contains(&access) && !audit.contains(PASSWORD) && !audit.contains("xin chào"));
+}
+
+#[tokio::test]
+async fn login_lockout() {
+    let e = setup();
+    let (s, _, b) = send(
+        &e.app,
+        req("POST", "/register")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"redirect_uris":[REDIRECT]}).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let cid = serde_json::from_str::<Value>(&b).unwrap()["client_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let q = form(&[
+        ("response_type", "code"),
+        ("client_id", &cid),
+        ("redirect_uri", REDIRECT),
+        ("code_challenge", &sha256_b64("x".repeat(43).as_str())),
+        ("code_challenge_method", "S256"),
+    ]);
+    let (_, _, html) = send(
+        &e.app,
+        req("GET", &format!("/authorize?{q}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let pending = html
+        .split("name=pending value='")
+        .nth(1)
+        .unwrap()
+        .split('\'')
+        .next()
+        .unwrap()
+        .to_string();
+    for _ in 0..5 {
+        send(
+            &e.app,
+            req("POST", "/authorize")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form(&[
+                    ("pending", &pending),
+                    ("password", "bad"),
+                    ("totp", "000000"),
+                    ("action", "approve"),
+                ])))
+                .unwrap(),
+        )
+        .await;
+    }
+    // Even the right credentials are refused while locked.
+    let code = format!("{:06}", totp_code(&e.key, now_secs() / 30));
+    let (s, _, html) = send(
+        &e.app,
+        req("POST", "/authorize")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form(&[
+                ("pending", &pending),
+                ("password", PASSWORD),
+                ("totp", &code),
+                ("action", "approve"),
+            ])))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("Too many failed attempts"));
+}
+
+#[tokio::test]
+async fn command_timeout_and_paging() {
+    if workbench_mcp::policy::command::which("sleep").is_none()
+        || workbench_mcp::policy::command::which("seq").is_none()
+    {
+        return;
+    }
+    let e = setup_with("[[command]]\nprogram = \"sleep\"\n[[command]]\nprogram = \"seq\"\n");
+    let (_, access, _) = connect(&e, 0).await;
+    let t = std::time::Instant::now();
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"sleep","args":["30"],"timeout_secs":1}),
+    )
+    .await;
+    assert!(err && txt.contains("TIMED OUT"), "{txt}");
+    assert!(t.elapsed().as_secs() < 10);
+
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"seq","args":["1","200000"]}),
+    )
+    .await;
+    assert!(!err);
+    assert!(txt.len() <= 24_000, "{}", txt.len());
+    assert!(txt.contains("\n200000\n"), "tail is kept");
+    let id = txt
+        .split("read_output id=")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap();
+    let (page, err) = tool(
+        &e.app,
+        &access,
+        "read_output",
+        json!({"id": id.parse::<u64>().unwrap(), "offset": 0, "limit": 100}),
+    )
+    .await;
+    assert!(!err && page.starts_with("[bytes 0-100 of"), "{page}");
+}

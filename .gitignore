@@ -1,0 +1,7 @@
+target/
+*.log
+/data/
+config.toml
+auth.toml
+state.json
+.env

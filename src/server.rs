@@ -1,0 +1,251 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use serde_json::json;
+use tokio::sync::Semaphore;
+
+use crate::audit::Audit;
+use crate::config::Config;
+use crate::oauth::secrets::Secrets;
+use crate::oauth::store::Store;
+use crate::policy::command::CommandPolicy;
+use crate::policy::path::PathGuard;
+use crate::ratelimit::Window;
+use crate::tools::exec::OutputStore;
+
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub guard: PathGuard,
+    pub policy: CommandPolicy,
+    pub store: Store,
+    pub secrets: Arc<Secrets>,
+    pub audit: Audit,
+    pub tool_rate: Window,
+    pub login_failures: Window,
+    pub registrations: Window,
+    pub token_rate: Window,
+    pub outputs: OutputStore,
+    pub cmd_sem: Semaphore,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    disable_file: PathBuf,
+    revoke_file: PathBuf,
+}
+
+pub type App = Arc<AppState>;
+
+pub fn auth_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("auth.toml")
+}
+pub fn disable_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("DISABLED")
+}
+pub fn revoke_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("REVOKE")
+}
+
+impl AppState {
+    pub fn new(
+        cfg: Config,
+        secrets: Secrets,
+        config_path: Option<&Path>,
+        persist: bool,
+    ) -> anyhow::Result<App> {
+        let dd = cfg.server.data_dir.clone();
+        let guard = PathGuard::new(&cfg, config_path)?;
+        for (name, root) in guard.roots() {
+            if dd.starts_with(root)
+                || std::fs::canonicalize(&dd)
+                    .map(|d| d.starts_with(root))
+                    .unwrap_or(false)
+            {
+                tracing::warn!("data_dir is inside workspace '{name}'; it is still blocked from tools, but keep it outside");
+            }
+            if *root == crate::config::home_dir() {
+                tracing::warn!(
+                    "workspace '{name}' is your whole home directory; consider a narrower root"
+                );
+            }
+        }
+        let policy = CommandPolicy::new(&cfg.commands)?;
+        let o = &cfg.oauth;
+        let store = Store::open(
+            persist.then(|| dd.join("state.json")),
+            o.access_token_ttl_secs,
+            o.refresh_token_ttl_secs,
+            o.max_clients,
+        )?;
+        let public = url::Url::parse(&cfg.server.public_url)?;
+        let mut allowed_hosts = vec![];
+        if let Some(h) = public.host_str() {
+            allowed_hosts.push(match public.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_string(),
+            });
+        }
+        let port = cfg.server.bind.port();
+        allowed_hosts.push(format!("127.0.0.1:{port}"));
+        allowed_hosts.push(format!("localhost:{port}"));
+        allowed_hosts.push(format!("[::1]:{port}"));
+        let mut allowed_origins = vec![cfg.public_origin(), "https://claude.ai".into()];
+        allowed_origins.extend(cfg.server.allowed_origins.iter().cloned());
+        let lim = &cfg.limits;
+        Ok(Arc::new(AppState {
+            guard,
+            policy,
+            store,
+            secrets: Arc::new(secrets),
+            audit: Audit::new(dd.join("audit.log")),
+            tool_rate: Window::new(lim.tool_calls_per_minute, Duration::from_secs(60)),
+            login_failures: Window::new(o.max_login_failures, Duration::from_secs(900)),
+            registrations: Window::new(o.registrations_per_hour, Duration::from_secs(3600)),
+            token_rate: Window::new(120, Duration::from_secs(60)),
+            outputs: OutputStore::new(lim.output_store_entries),
+            cmd_sem: Semaphore::new(lim.max_concurrent_commands.max(1)),
+            allowed_hosts,
+            allowed_origins,
+            disable_file: disable_file(&dd),
+            revoke_file: revoke_file(&dd),
+            cfg: Arc::new(cfg),
+        }))
+    }
+}
+
+pub fn router(app: App) -> Router {
+    let body_limit = app.cfg.limits.request_body_bytes;
+    Router::new()
+        .route(
+            "/mcp",
+            post(crate::mcp::handle)
+                .get(method_not_allowed)
+                .delete(method_not_allowed),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(crate::oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(crate::oauth::as_metadata),
+        )
+        .route("/register", post(crate::oauth::register))
+        .route(
+            "/authorize",
+            get(crate::oauth::authorize_get).post(crate::oauth::authorize_post),
+        )
+        .route("/token", post(crate::oauth::token))
+        .route("/healthz", get(|| async { "ok" }))
+        .layer(middleware::from_fn_with_state(app.clone(), guard_layer))
+        .layer(DefaultBodyLimit::max(body_limit))
+        .with_state(app)
+}
+
+async fn method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST")],
+        "this server answers MCP over POST only",
+    )
+        .into_response()
+}
+
+/// Host/Origin checks (DNS-rebinding defence), kill switch, revocation trigger
+/// and security headers on every response.
+async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .map(|h| h.to_ascii_lowercase());
+    let host_ok = match &host {
+        Some(h) => app.allowed_hosts.iter().any(|a| a == h),
+        None => req.uri().host().is_some(),
+    };
+    if !host_ok {
+        return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
+    }
+    if let Some(origin) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|o| o.to_str().ok())
+    {
+        if origin != "null" && !app.allowed_origins.iter().any(|a| a == origin) {
+            return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+        }
+        if origin == "null" {
+            return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+        }
+    }
+    let path = req.uri().path().to_string();
+    if path != "/healthz" && app.disable_file.exists() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "3600")],
+            axum::Json(json!({"error": "server disabled by owner (kill switch)"})),
+        )
+            .into_response();
+    }
+    if app.revoke_file.exists() {
+        app.store.revoke_all();
+        let _ = std::fs::remove_file(&app.revoke_file);
+        app.audit.log("revoke_all", json!({}));
+        tracing::warn!("all tokens revoked");
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    h.insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    resp
+}
+
+pub async fn serve(app: App) -> anyhow::Result<()> {
+    let addr = app.cfg.server.bind;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(
+        "workbench-mcp listening on http://{addr} (public: {}/mcp, mode: {:?})",
+        app.cfg.public_origin(),
+        app.cfg.server.mode
+    );
+    app.audit.log(
+        "start",
+        json!({"bind": addr.to_string(), "mode": app.cfg.server.mode}),
+    );
+    axum::serve(listener, router(app))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        _ = term.recv() => {},
+    }
+    tracing::info!("shutting down");
+}

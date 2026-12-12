@@ -1,0 +1,21 @@
+[server]
+bind = "127.0.0.1:8787"
+public_url = "https://mcp.example.com"
+data_dir = "/data"
+mode = "read_only"
+
+[[workspace]]
+name = "workspace"
+path = "/workspace"
+
+[[command]]
+program = "git"
+read_only = true
+subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog"]
+deny_args = ["--output", "--ext-diff", "--textconv", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-index"]
+
+[[command]]
+program = "git"
+read_only = false
+subcommands = ["add", "commit", "restore", "switch", "checkout", "stash", "branch", "mv", "rm"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-verify"]
