@@ -25,39 +25,47 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create config (if missing) and the owner password / TOTP secret.
+    /// First setup: write the config and set the owner password (+ TOTP).
     Init {
-        /// Public HTTPS origin served by Cloudflare Tunnel, e.g. https://mcp.example.com
+        /// Public HTTPS URL served by Cloudflare Tunnel, e.g. https://mcp.example.com
         #[arg(long)]
         public_url: Option<String>,
-        /// Workspace root(s) to expose. Repeatable.
+        /// A folder agents may work in. Repeat for more.
         #[arg(long)]
         workspace: Vec<PathBuf>,
-        /// Skip TOTP (password only). Not recommended.
-        #[arg(long)]
-        no_totp: bool,
-        /// Read the password from stdin instead of prompting.
-        #[arg(long)]
-        password_stdin: bool,
-        /// Replace existing auth.toml (also revokes nothing by itself).
-        #[arg(long)]
-        force: bool,
+        #[command(flatten)]
+        login: LoginArgs,
     },
-    /// Run the server.
+    /// Run the server (in the foreground; see the README to run it as a service).
     Serve,
-    /// Validate the config and print the effective settings.
+    /// Check the config and print the URL, workspaces, commands and limits.
     Check,
-    /// Revoke every access/refresh token (works while the server runs).
-    RevokeAll,
-    /// Kill switch: refuse all requests until `enable`.
-    Disable,
+    /// Set a new owner password and a new TOTP secret.
+    Passwd {
+        #[command(flatten)]
+        login: LoginArgs,
+    },
+    /// Sign out every connected agent (they must log in again).
+    Logout,
+    /// Kill switch: refuse every request and stop running commands.
+    Lock,
     /// Turn the kill switch off.
-    Enable,
-    /// Look at or clear what connected agents remember about their sessions.
+    Unlock,
+    /// List, show or clear what agents remember about past sessions.
     Memory {
         #[command(subcommand)]
         cmd: MemoryCmd,
     },
+}
+
+#[derive(clap::Args)]
+struct LoginArgs {
+    /// Password only, no TOTP code. Not recommended.
+    #[arg(long)]
+    no_totp: bool,
+    /// Read the password from stdin instead of prompting.
+    #[arg(long)]
+    password_stdin: bool,
 }
 
 #[derive(Subcommand)]
@@ -92,17 +100,14 @@ fn main() -> Result<()> {
         Cmd::Init {
             public_url,
             workspace,
-            no_totp,
-            password_stdin,
-            force,
-        } => init(
-            &config_path,
-            public_url,
-            workspace,
-            no_totp,
-            password_stdin,
-            force,
-        ),
+            login,
+        } => init(&config_path, public_url, workspace, &login),
+        Cmd::Passwd { login } => {
+            let cfg = Config::load(&config_path)?;
+            set_login(&cfg, &login)?;
+            println!("A running server uses it at the next login. Agents already connected stay signed in; `workbench-mcp logout` signs them out.");
+            Ok(())
+        }
         Cmd::Serve => {
             let cfg = Config::load(&config_path)?;
             let secrets = Secrets::load(&server::auth_file(&cfg.server.data_dir))?;
@@ -126,10 +131,13 @@ fn main() -> Result<()> {
             println!("config OK: {}", config_path.display());
             println!("MCP URL for Claude: {}", app.cfg.resource_url());
             println!("TOTP: {}", if totp { "on" } else { "off" });
+            if app.is_disabled() {
+                println!("LOCKED: every request is refused until `workbench-mcp unlock`");
+            }
             print!("{}", workbench_mcp::tools::server_info(&app));
             Ok(())
         }
-        Cmd::RevokeAll => {
+        Cmd::Logout => {
             let cfg = Config::load(&config_path)?;
             let dd = &cfg.server.data_dir;
             util::write_private_atomic(&server::revoke_file(dd), b"1")?;
@@ -137,26 +145,26 @@ fn main() -> Result<()> {
             let store =
                 workbench_mcp::oauth::store::Store::open(Some(dd.join("state.json")), 1, 1, 1000)?;
             store.revoke_all();
-            println!("All tokens revoked. Claude will ask you to reconnect.");
+            println!("Every agent is signed out and must log in again.");
             Ok(())
         }
-        Cmd::Disable => {
+        Cmd::Lock => {
             let cfg = Config::load(&config_path)?;
             util::write_private_atomic(&server::disable_file(&cfg.server.data_dir), b"1")?;
-            println!("Kill switch ON: every request is refused until `workbench-mcp enable`.");
+            println!("Locked: requests are refused and running commands stop, until `workbench-mcp unlock`.");
             Ok(())
         }
         Cmd::Memory { cmd } => {
             let cfg = Config::load(&config_path)?;
             memory_cmd(&cfg.server.data_dir.join("memory"), cmd)
         }
-        Cmd::Enable => {
+        Cmd::Unlock => {
             let cfg = Config::load(&config_path)?;
             let f = server::disable_file(&cfg.server.data_dir);
             if f.exists() {
                 std::fs::remove_file(f)?;
             }
-            println!("Kill switch OFF.");
+            println!("Unlocked.");
             Ok(())
         }
     }
@@ -236,9 +244,7 @@ fn init(
     config_path: &PathBuf,
     public_url: Option<String>,
     workspace: Vec<PathBuf>,
-    no_totp: bool,
-    password_stdin: bool,
-    force: bool,
+    login: &LoginArgs,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if !config_path.exists() {
@@ -261,38 +267,46 @@ fn init(
         std::fs::write(config_path, config::starter_config(&url, &dd, &roots))?;
         std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600))?;
         println!("wrote {}", config_path.display());
+    } else if public_url.is_some() || !workspace.is_empty() {
+        println!(
+            "{} exists; --public-url/--workspace ignored (edit the file instead)",
+            config_path.display()
+        );
     }
     let cfg = Config::load(config_path)?;
+    if server::auth_file(&cfg.server.data_dir).exists() {
+        println!("Already set up. `workbench-mcp passwd` sets a new password.");
+    } else {
+        set_login(&cfg, login)?;
+    }
+    println!("\nNext: `workbench-mcp check`, then `workbench-mcp serve`.");
+    println!("Connector URL: {}", cfg.resource_url());
+    Ok(())
+}
+
+/// Ask for the owner password, make a TOTP secret and write auth.toml.
+fn set_login(cfg: &Config, login: &LoginArgs) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let dd = &cfg.server.data_dir;
     std::fs::create_dir_all(dd)?;
     std::fs::set_permissions(dd, std::fs::Permissions::from_mode(0o700))?;
-    let auth = server::auth_file(dd);
-    if auth.exists() && !force {
-        println!("{} already exists (use --force to replace)", auth.display());
-        return Ok(());
-    }
-    let pw = read_password(password_stdin)?;
+    let pw = read_password(login.password_stdin)?;
     if pw.chars().count() < 12 {
         bail!("password must be at least 12 characters");
     }
-    let totp_secret = if no_totp {
-        None
-    } else {
-        Some(secrets::base32_encode(&util::random_bytes(20)))
-    };
+    let totp_secret = (!login.no_totp).then(|| secrets::base32_encode(&util::random_bytes(20)));
     let file = AuthFile {
         password_hash: secrets::hash_password(&pw)?,
         totp_secret: totp_secret.clone(),
     };
+    let auth = server::auth_file(dd);
     util::write_private_atomic(&auth, toml::to_string(&file)?.as_bytes())?;
     println!("wrote {} (mode 600)", auth.display());
     if let Some(s) = totp_secret {
         println!("\nAdd this to your authenticator app (Google Authenticator, Aegis, 1Password…):");
         println!("  secret: {s}");
         println!("  url:    {}", secrets::otpauth_url(&s, "owner"));
-        println!("Keep it private. Run `init --force` to rotate.");
+        println!("Keep it private. `workbench-mcp passwd` makes a new one.");
     }
-    println!("\nNext: `workbench-mcp check`, then `workbench-mcp serve`.");
-    println!("Connector URL: {}", cfg.resource_url());
     Ok(())
 }

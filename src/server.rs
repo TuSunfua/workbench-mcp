@@ -19,7 +19,7 @@ use crate::oauth::store::Store;
 use crate::policy::command::CommandPolicy;
 use crate::policy::path::PathGuard;
 use crate::ratelimit::Window;
-use crate::tools::exec::OutputStore;
+use crate::tools::exec::Jobs;
 
 /// How long a request waits for a free slot before it gets 503.
 const REQUEST_QUEUE_WAIT: Duration = Duration::from_secs(10);
@@ -29,14 +29,17 @@ pub struct AppState {
     pub guard: PathGuard,
     pub policy: CommandPolicy,
     pub store: Store,
-    pub secrets: Arc<Secrets>,
+    /// Owner login, reloaded when `workbench-mcp passwd` rewrites auth.toml.
+    secrets: std::sync::Mutex<(Arc<Secrets>, Option<std::time::SystemTime>)>,
+    auth_path: Option<PathBuf>,
     pub audit: Audit,
     pub tool_rate: Window,
     pub login_failures: Window,
     pub registrations: Window,
     pub token_rate: Window,
-    pub outputs: OutputStore,
-    pub cmd_sem: Semaphore,
+    pub jobs: Jobs,
+    /// Command slots; a running job holds one.
+    pub cmd_sem: Arc<Semaphore>,
     /// Bounds file tools on the blocking pool (they wait for a permit).
     pub tool_sem: Semaphore,
     /// Bounds HTTP requests in flight (excess gets 503).
@@ -57,6 +60,10 @@ pub struct AppState {
 
 pub type App = Arc<AppState>;
 
+fn mtime(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
 pub fn auth_file(data_dir: &Path) -> PathBuf {
     data_dir.join("auth.toml")
 }
@@ -68,6 +75,32 @@ pub fn revoke_file(data_dir: &Path) -> PathBuf {
 }
 
 impl AppState {
+    /// The owner's login, re-read if auth.toml changed (a new password takes
+    /// effect without a restart; an invalid file keeps the old login).
+    pub fn secrets(&self) -> Arc<Secrets> {
+        let mut g = crate::util::lock(&self.secrets);
+        if let Some(p) = &self.auth_path {
+            let m = mtime(p);
+            if m.is_some() && m != g.1 {
+                match Secrets::load(p) {
+                    Ok(s) => {
+                        *g = (Arc::new(s), m);
+                        tracing::info!("owner login reloaded from {}", p.display());
+                    }
+                    Err(e) => {
+                        tracing::warn!("{} is invalid, keeping the old login: {e}", p.display())
+                    }
+                }
+            }
+        }
+        Arc::clone(&g.0)
+    }
+
+    /// Is the owner's kill switch (`workbench-mcp lock`) on?
+    pub fn is_disabled(&self) -> bool {
+        self.disable_file.exists()
+    }
+
     pub fn new(
         mut cfg: Config,
         secrets: Secrets,
@@ -110,12 +143,15 @@ impl AppState {
         allowed_hosts.push(format!("[::1]:{port}"));
         let mut allowed_origins = vec![cfg.public_origin(), "https://claude.ai".into()];
         allowed_origins.extend(cfg.server.allowed_origins.iter().cloned());
+        let auth_path = persist.then(|| auth_file(&dd));
+        let auth_mtime = auth_path.as_deref().and_then(mtime);
         let lim = &cfg.limits;
         Ok(Arc::new(AppState {
             guard,
             policy,
             store,
-            secrets: Arc::new(secrets),
+            secrets: std::sync::Mutex::new((Arc::new(secrets), auth_mtime)),
+            auth_path,
             audit: Audit::new(dd.join("audit.log")),
             tool_rate: Window::new(
                 match lim.tool_calls_per_minute {
@@ -127,8 +163,8 @@ impl AppState {
             login_failures: Window::new(o.max_login_failures, Duration::from_secs(900)),
             registrations: Window::new(o.registrations_per_hour, Duration::from_secs(3600)),
             token_rate: Window::new(120, Duration::from_secs(60)),
-            outputs: OutputStore::new(lim.output_store_entries, lim.output_store_bytes),
-            cmd_sem: Semaphore::new(lim.max_concurrent_commands),
+            jobs: Jobs::new(lim.output_store_entries, lim.output_store_bytes),
+            cmd_sem: Arc::new(Semaphore::new(lim.max_concurrent_commands)),
             tool_sem: Semaphore::new(lim.max_concurrent_tools),
             req_sem: Semaphore::new(lim.max_inflight_requests),
             procs: crate::tools::exec::ProcRegistry::default(),
@@ -215,7 +251,7 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
         }
     }
     let path = req.uri().path().to_string();
-    if path != "/healthz" && app.disable_file.exists() {
+    if path != "/healthz" && app.is_disabled() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "3600")],

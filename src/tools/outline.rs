@@ -7,12 +7,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use ignore::WalkBuilder;
 use regex::Regex;
 use serde::Deserialize;
 
 use super::{ToolError, ToolResult};
-use crate::policy::path::Intent;
 use crate::server::AppState;
 use crate::util::clip_line;
 
@@ -215,18 +213,21 @@ pub struct OutlineArgs {
 }
 
 pub fn outline(app: &AppState, a: OutlineArgs) -> ToolResult {
-    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+    let scope = super::Scope::new(app, &a.path)?;
     let lim = &app.cfg.limits;
     let budget = lim.max_output_chars.saturating_sub(200);
-    if r.abs.is_file() {
-        let (re, code) = lang_for(&r.abs).ok_or_else(|| {
+    if let Some(file) = scope.single().filter(|p| p.is_file()) {
+        let (re, code) = lang_for(file).ok_or_else(|| {
             ToolError::msg("no outline for this file type; use search or read_file")
         })?;
-        let text = super::fs::read_text_for_search(&app.guard, &r.abs, lim.max_file_bytes)
+        let text = super::fs::read_text_for_search(&app.guard, file, lim.max_file_bytes)
             .ok_or_else(|| ToolError::msg("not readable here (binary, too large or hidden)"))?;
         let mut body = String::new();
         let (n, lines) = outline_text(re, code, &text, &mut body);
-        let mut out = format!("{} ({lines} lines, {n} symbols)\n", r.display(&app.guard));
+        let mut out = format!(
+            "{} ({lines} lines, {n} symbols)\n",
+            app.guard.display_abs(file)
+        );
         if cut_at_line(&mut body, budget) {
             body.push_str("[truncated; read_file the rest]\n");
         }
@@ -239,7 +240,8 @@ pub fn outline(app: &AppState, a: OutlineArgs) -> ToolResult {
     let mut out = String::new();
     let (mut files, mut symbols) = (0usize, 0usize);
     let mut cut_short = false;
-    let walker = WalkBuilder::new(&r.abs)
+    let walker = scope
+        .walker()
         .follow_links(false)
         .sort_by_file_name(std::cmp::Ord::cmp)
         .build();
@@ -248,7 +250,7 @@ pub fn outline(app: &AppState, a: OutlineArgs) -> ToolResult {
             continue;
         }
         let p = entry.path();
-        if !wanted(&r.abs, p) {
+        if !wanted(scope.base(p), p) {
             continue;
         }
         let Some((re, code)) = lang_for(p) else {

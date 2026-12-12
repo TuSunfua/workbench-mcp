@@ -13,7 +13,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::config::Mode;
-use crate::policy::path::PathError;
+use std::path::Path;
+
+use crate::policy::path::{Intent, PathError, Resolved};
 use crate::server::AppState;
 
 #[derive(Debug)]
@@ -166,7 +168,7 @@ const DEFS: &[Def] = &[
         desc: "Apply a unified diff (git diff, many files) atomically: every hunk must match or nothing is written. Adds, deletes and renames ('rename from'/'rename to' lines, as git diff -M writes) OK; no binaries.",
         schema: || json!({"type":"object","required":["patch"],"properties":{
             "patch":{"type":"string"},
-            "dir":{"type":"string","description":"base dir, default first root or '@name'"},
+            "dir":{"type":"string","description":"base dir, e.g. '@name'"},
             "expect_sha256":{"type":"object","additionalProperties":{"type":"string"},"description":"path: sha256 prefix"},
             "dry_run":{"type":"boolean"}}}),
     },
@@ -204,20 +206,23 @@ const DEFS: &[Def] = &[
         name: "run_command",
         write: false,
         destructive: true,
-        desc: "Run an allowlisted program, no shell (no pipes, globs, redirects). Long output shows head+tail; read_output pages the rest.",
+        desc: "Run an allowlisted program, no shell (no pipes, globs, redirects). Returns after wait_secs; a longer command keeps running, follow up with read_output. Long output shows head+tail.",
         schema: || json!({"type":"object","required":["program"],"properties":{
             "program":{"type":"string"},
             "args":{"type":"array","items":{"type":"string"}},
             "cwd":{"type":"string"},
-            "timeout_secs":{"type":"integer"}}}),
+            "timeout_secs":{"type":"integer"},
+            "wait_secs":{"type":"integer"}}}),
     },
     Def {
         name: "read_output",
         write: false,
         destructive: false,
-        desc: "Page the full output of a recent run_command.",
+        desc: "Wait for (wait_secs), stop, or page (offset/limit) a run_command by id.",
         schema: || json!({"type":"object","required":["id"],"properties":{
             "id":{"type":"integer"},
+            "wait_secs":{"type":"integer"},
+            "stop":{"type":"boolean"},
             "stream":{"type":"string","enum":["stdout","stderr"]},
             "offset":{"type":"integer","description":"bytes"},
             "limit":{"type":"integer","description":"bytes"}}}),
@@ -270,6 +275,59 @@ fn glob_matcher(g: &str) -> Result<globset::GlobMatcher, ToolError> {
 
 /// Optional file filter for search and outline: matches the path under
 /// `root` or the bare file name.
+/// What a listing or search covers: `path`, or every root when `path` is
+/// "." and there are several, so no root is favoured. A root inside another
+/// is covered by the outer one.
+pub(crate) struct Scope(pub Vec<Resolved>);
+
+impl Scope {
+    pub fn new(app: &AppState, path: &str) -> Result<Self, ToolError> {
+        let roots = app.guard.roots();
+        if roots.len() > 1 && matches!(path.trim(), "" | "." | "./") {
+            let outer = |r: &Path| !roots.iter().any(|(_, o)| o != r && r.starts_with(o));
+            return Ok(Self(
+                roots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, r))| outer(r))
+                    .map(|(root, (_, r))| Resolved {
+                        abs: r.clone(),
+                        root,
+                        rel: Default::default(),
+                    })
+                    .collect(),
+            ));
+        }
+        Ok(Self(vec![app.guard.resolve(path, Intent::Existing)?]))
+    }
+
+    /// The path itself, when the scope is one path.
+    pub fn single(&self) -> Option<&Path> {
+        match self.0.as_slice() {
+            [r] => Some(&r.abs),
+            _ => None,
+        }
+    }
+
+    pub fn walker(&self) -> ignore::WalkBuilder {
+        let mut w = ignore::WalkBuilder::new(&self.0[0].abs);
+        for r in &self.0[1..] {
+            w.add(&r.abs);
+        }
+        w
+    }
+
+    /// The scope path that `p` was found under.
+    pub fn base(&self, p: &Path) -> &Path {
+        self.0
+            .iter()
+            .map(|r| r.abs.as_path())
+            .filter(|b| p.starts_with(b))
+            .max_by_key(|b| b.as_os_str().len())
+            .unwrap_or(&self.0[0].abs)
+    }
+}
+
 fn glob_filter(
     g: Option<&str>,
 ) -> Result<impl Fn(&std::path::Path, &std::path::Path) -> bool, ToolError> {
@@ -291,20 +349,14 @@ pub fn server_info(app: &AppState) -> String {
     s.push_str(env!("CARGO_PKG_VERSION"));
     let _ = writeln!(
         s,
-        "\nmode: {}\nroots (relative paths use the first; others via '@name/path'):",
+        "\nmode: {}\nroots ('@name/path' picks one; a relative path goes to the root that has it):",
         match app.cfg.server.mode {
             Mode::ReadOnly => "read_only",
             Mode::ReadWrite => "read_write",
         }
     );
-    for (i, (n, p)) in app.guard.roots().iter().enumerate() {
-        let _ = writeln!(
-            s,
-            "  {}@{} = {}",
-            if i == 0 { "*" } else { " " },
-            n,
-            p.display()
-        );
+    for (n, p) in app.guard.roots() {
+        let _ = writeln!(s, "  @{n} = {}", p.display());
     }
     s.push_str("commands:\n");
     s.push_str(&app.policy.describe(app.cfg.server.mode));
@@ -338,6 +390,10 @@ pub async fn call(
         "server_info" => Ok(server_info(app)),
         "run_command" => match parse(args) {
             Ok(a) => exec::run_command(app, a).await,
+            Err(e) => Err(e),
+        },
+        "read_output" => match parse(args) {
+            Ok(a) => exec::read_output(app, a).await,
             Err(e) => Err(e),
         },
         _ => {
@@ -468,7 +524,6 @@ fn sync_call(
         "edit_file" => parse(args).and_then(|a| fs::edit_file(app, a)),
         "write_file" => parse(args).and_then(|a| fs::write_file(app, a)),
         "file_op" => parse(args).and_then(|a| fileop::file_op(app, a)),
-        "read_output" => parse(args).and_then(|a| exec::read_output(app, a)),
         _ => Err(ToolError::msg("unknown tool")),
     }
 }

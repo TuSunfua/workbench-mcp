@@ -11,8 +11,9 @@ mode = "read_only"                      # or "read_write"
 # allow_non_loopback = false            # only for Docker setups that need it
 # allowed_origins = []
 
-# Every file operation is confined to these roots. Relative paths use the first;
-# other roots are addressed as "@name/path".
+# Every file operation is confined to these roots, all treated alike:
+# "@name/path" picks one; a relative path goes to the root that has it (with
+# one root, to that root).
 [[workspace]]
 name = "code"
 path = "~/code"
@@ -34,6 +35,8 @@ request_body_bytes = 25165824  # 24 MiB, must exceed max_write_bytes (JSON escap
 tool_calls_per_minute = 600    # 0 = no limit
 command_timeout_secs = 300
 max_command_timeout_secs = 3600
+command_wait_secs = 50         # a call waits this long, then the command runs on and
+                               # read_output follows up; stay under Cloudflare's 100 s
 max_concurrent_commands = 0    # auto: 1 per CPU (4-16); more wait up to 60 s
 capture_bytes = 8388608        # per stream, kept in memory for read_output
 output_store_entries = 32

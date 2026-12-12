@@ -80,6 +80,11 @@ pub struct Limits {
     pub tool_calls_per_minute: u32,
     pub command_timeout_secs: u64,
     pub max_command_timeout_secs: u64,
+    /// How long one call waits for a command before it returns what it has
+    /// and the command carries on in the background (`read_output` follows
+    /// up). Keep it under your proxy's response limit (Cloudflare: 100 s)
+    /// and the client's request timeout (often 60 s).
+    pub command_wait_secs: u64,
     /// Commands running at once (0 = auto: one per CPU, 4-16). More wait
     /// up to a minute for a free slot instead of failing.
     pub max_concurrent_commands: usize,
@@ -127,6 +132,7 @@ impl Default for Limits {
             tool_calls_per_minute: 600,
             command_timeout_secs: 300,
             max_command_timeout_secs: 3600,
+            command_wait_secs: 50,
             max_concurrent_commands: 0,
             capture_bytes: 8 * MIB,
             output_store_entries: 32,
@@ -199,13 +205,15 @@ impl Limits {
     pub fn summary(&self) -> String {
         format!(
             "limits: output {} chars/call, read_file {} lines by default (max {}), \
-             {} commands at once, command timeout {}s (max {}s)\n",
+             {} commands at once, command timeout {}s (max {}s), a call waits {}s then \
+             the command runs on\n",
             self.max_output_chars,
             self.default_read_lines,
             self.max_read_lines,
             self.max_concurrent_commands,
             self.command_timeout_secs,
-            self.max_command_timeout_secs
+            self.max_command_timeout_secs,
+            self.command_wait_secs
         )
     }
 }
@@ -595,18 +603,21 @@ pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
+/// `$XDG_*_HOME`, used only when it is set to an absolute path (as the XDG
+/// spec says); otherwise `~/<fallback>`.
+fn xdg(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home_dir().join(fallback))
+}
+
 pub fn default_config_path() -> PathBuf {
-    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(x).join("workbench-mcp/config.toml");
-    }
-    home_dir().join(".config/workbench-mcp/config.toml")
+    xdg("XDG_CONFIG_HOME", ".config").join("workbench-mcp/config.toml")
 }
 
 pub fn default_data_dir() -> PathBuf {
-    if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(x).join("workbench-mcp");
-    }
-    home_dir().join(".local/share/workbench-mcp")
+    xdg("XDG_DATA_HOME", ".local/share").join("workbench-mcp")
 }
 
 /// Expand a leading `~/`.
@@ -735,24 +746,40 @@ impl Config {
 
 /// A starter config written by `init`.
 pub fn starter_config(public_url: &str, data_dir: &Path, roots: &[PathBuf]) -> String {
+    // TOML-quoted, so any path or URL stays one valid string.
+    let q = |v: &str| toml::Value::String(v.into()).to_string();
     let mut s = String::new();
     let _ = write!(s,
         "# workbench-mcp configuration. See config.example.toml for every option.\n\n\
-         [server]\nbind = \"127.0.0.1:8787\"\npublic_url = \"{}\"\ndata_dir = \"{}\"\n\
+         [server]\nbind = \"127.0.0.1:8787\"\npublic_url = {}\ndata_dir = {}\n\
          # read_only: list/read/search + read-only commands. read_write: also edit files and run all allowlisted commands.\n\
          mode = \"read_only\"\n\n",
-        public_url,
-        data_dir.display()
+        q(public_url),
+        q(&data_dir.to_string_lossy())
     );
+    let mut names: Vec<String> = vec![];
     for (i, r) in roots.iter().enumerate() {
-        let name = r
-            .file_name()
-            .map_or_else(|| format!("root{i}"), |n| n.to_string_lossy().to_string());
+        let base = r.file_name().map_or_else(
+            || format!("root{i}"),
+            |n| n.to_string_lossy().replace('/', ""),
+        );
+        // Two folders with the same name (~/a/api, ~/b/api) get api, api2.
+        let name = (1..)
+            .map(|k| {
+                if k == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}{k}")
+                }
+            })
+            .find(|n| !names.contains(n))
+            .unwrap_or(base);
+        names.push(name.clone());
         let _ = writeln!(
             s,
-            "[[workspace]]\nname = \"{}\"\npath = \"{}\"\n",
-            name,
-            r.display()
+            "[[workspace]]\nname = {}\npath = {}\n",
+            q(&name),
+            q(&r.to_string_lossy())
         );
     }
     s.push_str(DEFAULT_COMMANDS_TOML);

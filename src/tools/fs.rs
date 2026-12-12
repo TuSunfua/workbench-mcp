@@ -6,7 +6,6 @@ use std::io::{BufRead, BufReader, Read, Seek};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use ignore::WalkBuilder;
 use serde::Deserialize;
 
 use super::{ToolError, ToolResult};
@@ -36,29 +35,31 @@ pub struct ListArgs {
 const MAX_COUNTED: usize = 100_000;
 
 pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
-    let r = app.guard.resolve(&a.path, Intent::Existing)?;
-    if !r.abs.is_dir() {
+    let scope = super::Scope::new(app, &a.path)?;
+    if scope.single().is_some_and(|p| !p.is_dir()) {
         return Err(ToolError::msg("not a directory"));
     }
     let depth = a.depth.unwrap_or(2).clamp(1, 8);
     let max = a.max_entries.unwrap_or(300).clamp(1, 5000);
-    let mut out = format!("{}/\n", r.display(&app.guard));
+    let mut out = String::new();
     let mut shown = 0usize;
     let mut total = 0usize;
     let mut capped = false;
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(app.cfg.limits.walk_budget_secs);
-    let walker = WalkBuilder::new(&r.abs)
+    let walker = scope
+        .walker()
         .max_depth(Some(depth))
         .hidden(!a.hidden)
         .follow_links(false)
         .sort_by_file_name(std::cmp::Ord::cmp)
         .build();
     for entry in walker.flatten() {
+        let p = entry.path();
         if entry.depth() == 0 {
+            let _ = writeln!(out, "{}/", app.guard.display_abs(p));
             continue;
         }
-        let p = entry.path();
         if !app.guard.allowed_abs(p) {
             continue;
         }
@@ -237,13 +238,14 @@ pub struct FindArgs {
 }
 
 pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
-    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+    let scope = super::Scope::new(app, &a.path)?;
     let glob = super::glob_matcher(&a.glob)?;
     let max = a.max_results.unwrap_or(200).clamp(1, 5000);
     let mut out = String::new();
     let mut n = 0usize;
     let mut more = false;
-    for entry in WalkBuilder::new(&r.abs)
+    for entry in scope
+        .walker()
         .hidden(!a.hidden)
         .follow_links(false)
         .sort_by_file_name(std::cmp::Ord::cmp)
@@ -251,7 +253,7 @@ pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
         .flatten()
     {
         let p = entry.path();
-        let Ok(rel) = p.strip_prefix(&r.abs) else {
+        let Ok(rel) = p.strip_prefix(scope.base(p)) else {
             continue;
         };
         if rel.as_os_str().is_empty() || !glob.is_match(rel) {

@@ -2,12 +2,10 @@
 
 use std::fmt::Write as _;
 
-use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde::Deserialize;
 
 use super::{ToolError, ToolResult};
-use crate::policy::path::Intent;
 use crate::server::AppState;
 use crate::util::clip_line;
 
@@ -41,7 +39,7 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
     if a.pattern.is_empty() {
         return Err(ToolError::msg("pattern is empty"));
     }
-    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+    let scope = super::Scope::new(app, &a.path)?;
     let pat = if a.literal {
         regex::escape(&a.pattern)
     } else {
@@ -69,7 +67,8 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
     let mut scanned: u64 = 0;
     let mut budget_hit = false;
 
-    let walker = WalkBuilder::new(&r.abs)
+    let walker = scope
+        .walker()
         .hidden(!a.hidden)
         .follow_links(false)
         .sort_by_file_name(std::cmp::Ord::cmp)
@@ -79,7 +78,7 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
             continue;
         }
         let p = entry.path();
-        if !wanted(&r.abs, p) {
+        if !wanted(scope.base(p), p) {
             continue;
         }
         if scanned > max_scan || std::time::Instant::now() > deadline {

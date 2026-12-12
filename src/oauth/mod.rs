@@ -11,7 +11,6 @@ pub mod store;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -385,7 +384,7 @@ fn consent(app: &App, id: &str, p: &Pending, name: Option<&str>, err: Option<&st
     if let Some(e) = err {
         let _ = write!(body, "<p class=err>{}</p>", html_escape(e));
     }
-    let totp = if app.secrets.totp_enabled() {
+    let totp = if app.secrets().totp_enabled() {
         "<label>Authenticator code<input name=totp inputmode=numeric autocomplete=one-time-code pattern='[0-9]{6}' required></label>"
     } else {
         ""
@@ -448,7 +447,7 @@ pub async fn authorize_post(
     }
     let password = f.get("password").cloned().unwrap_or_default();
     let totp = f.get("totp").cloned().unwrap_or_default();
-    let secrets = Arc::clone(&app.secrets);
+    let secrets = app.secrets();
     let ok = tokio::task::spawn_blocking(move || {
         // Evaluate both so timing does not reveal which factor failed; the
         // TOTP step is only consumed once the password is known to be right.

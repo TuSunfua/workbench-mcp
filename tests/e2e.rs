@@ -36,6 +36,7 @@ fn setup_with(extra: &str) -> Env {
     let data = t.path().join("data");
     std::fs::create_dir_all(ws.join("src")).unwrap();
     std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(t.path().join("two")).unwrap(); // for a second root
     std::fs::write(
         ws.join("src/lib.rs"),
         "pub fn hello() -> &'static str {\n    \"hello\"\n}\n",
@@ -49,7 +50,7 @@ fn setup_with(extra: &str) -> Env {
         data.display(),
         ws.display(),
         workbench_mcp::config::DEFAULT_COMMANDS_TOML,
-        extra
+        extra.replace("{TMP}", &t.path().display().to_string())
     );
     let cfg: Config = toml::from_str(&toml).unwrap();
     cfg.validate().unwrap();
@@ -555,7 +556,7 @@ async fn full_flow() {
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // Kill switch + revoke-all with a fresh connection.
+    // lock + logout with a fresh connection.
     let (_, access3, _) = connect(&e, 1).await;
     std::fs::write(e.data.join("DISABLED"), "1").unwrap();
     let (s, _, _) = send(
@@ -665,7 +666,10 @@ async fn command_timeout_and_paging() {
     {
         return;
     }
-    let e = setup_with("[[command]]\nprogram = \"sleep\"\n[[command]]\nprogram = \"seq\"\n");
+    let e = setup_with(
+        "[[command]]\nprogram = \"sleep\"\n[[command]]\nprogram = \"seq\"\n\
+         [limits]\ncommand_wait_secs = 2\n",
+    );
     let (_, access, _) = connect(&e, 0).await;
     let t = std::time::Instant::now();
     let (txt, err) = tool(
@@ -677,6 +681,34 @@ async fn command_timeout_and_paging() {
     .await;
     assert!(err && txt.contains("TIMED OUT"), "{txt}");
     assert!(t.elapsed().as_secs() < 10);
+
+    // Longer than a call waits: two run side by side, each call returns at
+    // once (wait_secs 0) or after command_wait_secs, and read_output waits on.
+    let t = std::time::Instant::now();
+    let (a, err) = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"sleep","args":["3"],"wait_secs":0}),
+    )
+    .await;
+    assert!(!err && a.contains("(running 0s, id=2)"), "{a}");
+    let (b, err) = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"sleep","args":["3"]}),
+    )
+    .await;
+    assert!(
+        !err && b.contains("id=3)") && b.contains("still running"),
+        "{b}"
+    );
+    let (b, err) = tool(&e.app, &access, "read_output", json!({"id": 3})).await;
+    assert!(!err && b.contains("(exit 0,"), "{b}");
+    let (a, err) = tool(&e.app, &access, "read_output", json!({"id": 2})).await;
+    assert!(!err && a.contains("(exit 0,"), "{a}");
+    assert!(t.elapsed().as_secs() < 6, "they ran in parallel");
 
     let (txt, err) = tool(
         &e.app,
@@ -1359,7 +1391,8 @@ async fn commands_leave_nothing_behind() {
     let pid = txt.lines().last().unwrap().to_string();
     assert!(wait_gone(&pid).await, "grandchild {pid} survived");
 
-    // A cancelled request (client gone) kills the whole group too.
+    // A dropped request (a proxy's time limit, a client gone) leaves the
+    // command running; stop=true ends its whole group.
     let pidfile = e.ws.join("pid");
     let call = tool(
         &e.app,
@@ -1373,9 +1406,18 @@ async fn commands_leave_nothing_behind() {
             .is_err()
     );
     let pid = std::fs::read_to_string(&pidfile).unwrap();
+    assert!(!gone(&pid), "a dropped request must not kill the command");
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "read_output",
+        json!({"id": 2, "stop": true}),
+    )
+    .await;
+    assert!(err && txt.contains("(stopped,"), "{txt}");
     assert!(
         wait_gone(&pid).await,
-        "cancelled command's child {pid} survived"
+        "stopped command's child {pid} survived"
     );
 
     // Limits: no core dumps, a file-size cap and a lower CPU priority.
@@ -1401,4 +1443,61 @@ async fn commands_leave_nothing_behind() {
         .split_whitespace()
         .nth(16);
     assert_eq!(nice, Some("10"), "{txt}");
+}
+
+#[tokio::test]
+async fn two_workspaces_are_equal() {
+    let e = setup_with("[[workspace]]\nname = \"two\"\npath = \"{TMP}/two\"\n");
+    let two = e.ws.parent().unwrap().join("two");
+    std::fs::create_dir_all(two.join("src")).unwrap();
+    std::fs::write(two.join("src/lib.rs"), "pub fn hello2() {}\n").unwrap();
+    std::fs::write(two.join("notes.md"), "# Notes\n").unwrap();
+    let (_, access, _) = connect(&e, 0).await;
+
+    // Listings and searches with no path cover every workspace, shown alike.
+    let (txt, err) = tool(&e.app, &access, "list_dir", json!({"depth": 1})).await;
+    assert!(
+        !err && txt.contains("@ws/\n") && txt.contains("@two/\n"),
+        "{txt}"
+    );
+    let (txt, err) = tool(&e.app, &access, "search", json!({"pattern":"fn hello"})).await;
+    assert!(!err, "{txt}");
+    assert!(
+        txt.contains("@ws/src/lib.rs") && txt.contains("@two/src/lib.rs"),
+        "{txt}"
+    );
+    let (txt, _) = tool(&e.app, &access, "find_files", json!({"glob":"**/*.md"})).await;
+    assert_eq!(txt.trim(), "@two/notes.md");
+    let (txt, _) = tool(&e.app, &access, "outline", json!({"glob":"*.rs"})).await;
+    assert!(
+        txt.contains("@ws/src/lib.rs") && txt.contains("@two/src/lib.rs"),
+        "{txt}"
+    );
+
+    // A relative path goes to the one workspace that has it; else say which.
+    let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"notes.md"})).await;
+    assert!(!err && txt.contains("1|# Notes"), "{txt}");
+    let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
+    assert!(err && txt.contains("@ws/, @two/"), "{txt}");
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "read_file",
+        json!({"path":"@two/src/lib.rs"}),
+    )
+    .await;
+    assert!(!err && txt.contains("hello2"), "{txt}");
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "edit_file",
+        json!({"path":"notes.md","old_string":"# Notes","new_string":"# Notes 2"}),
+    )
+    .await;
+    assert!(!err && txt.contains("@two/notes.md"), "{txt}");
+    let (txt, _) = tool(&e.app, &access, "server_info", json!({})).await;
+    assert!(
+        txt.contains("  @ws = ") && txt.contains("  @two = ") && !txt.contains('*'),
+        "{txt}"
+    );
 }

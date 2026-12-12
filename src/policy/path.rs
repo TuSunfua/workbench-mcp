@@ -1,8 +1,11 @@
 //! Confines every path to the configured workspace roots.
 //!
 //! Rules:
-//! * Relative paths resolve against the first root; `@name/...` picks a root by name;
-//!   absolute paths must already be inside a root.
+//! * `@name/...` picks a root by name; absolute paths must already be inside
+//!   a root. No root is the default: with one root a relative path is under
+//!   it; with several, it goes to the one root where it exists (for a new
+//!   path, where its nearest parent exists), and is refused if that is not
+//!   exactly one.
 //! * `..` is resolved lexically, then the result is canonicalized (symlinks resolved)
 //!   and must still be inside a root. For paths that do not exist yet, the nearest
 //!   existing ancestor is canonicalized.
@@ -58,6 +61,8 @@ pub enum PathError {
     UnknownRoot(String),
     #[error("invalid path")]
     Invalid,
+    #[error("several workspaces fit; start the path with one of {0}")]
+    PickRoot(String),
 }
 
 impl PathGuard {
@@ -99,13 +104,60 @@ impl PathGuard {
         &self.roots
     }
 
+    /// How paths are shown: plain with one root, `@name/rel` (every root
+    /// alike) with several, so a shown path can always be passed back.
     pub fn display(&self, root: usize, rel: &Path) -> String {
         let r = rel.to_string_lossy();
-        let r = if r.is_empty() { "." } else { &r };
-        if root == 0 {
-            r.to_string()
-        } else {
-            format!("@{}/{}", self.roots[root].0, r)
+        match (self.roots.len(), r.is_empty()) {
+            (1, true) => ".".into(),
+            (1, false) => r.into_owned(),
+            (_, true) => format!("@{}", self.roots[root].0),
+            (_, false) => format!("@{}/{r}", self.roots[root].0),
+        }
+    }
+
+    /// `@a/, @b/`: every root name, for messages.
+    pub fn root_names(&self) -> String {
+        let names: Vec<String> = self.roots.iter().map(|(n, _)| format!("@{n}/")).collect();
+        names.join(", ")
+    }
+
+    /// The root a relative path belongs to when there are several: the one
+    /// where it exists, else (for a new path) the one where most of it does.
+    fn pick_root(&self, rel: &str, intent: Intent) -> Result<PathBuf, PathError> {
+        let mut denied = false;
+        let mut cands = Vec::new();
+        for (_, base) in &self.roots {
+            let Some(p) = normalize(&base.join(rel)) else {
+                continue;
+            };
+            match self.locate(&p) {
+                Some((_, r)) if self.is_denied_rel(&r) || self.is_protected(&p) => denied = true,
+                Some(_) => cands.push(p),
+                None => {}
+            }
+        }
+        if cands.is_empty() {
+            return Err(if denied {
+                PathError::Denied
+            } else {
+                PathError::Outside
+            });
+        }
+        // How much of the path exists under each root (all of it = exists).
+        let depth = |p: &Path| {
+            p.ancestors()
+                .position(|a| std::fs::symlink_metadata(a).is_ok())
+                .unwrap_or(usize::MAX)
+        };
+        let best = cands.iter().map(|p| depth(p)).min().unwrap_or(usize::MAX);
+        if best > 0 && intent == Intent::Existing {
+            return Err(PathError::NotFound);
+        }
+        let mut hits = cands.into_iter().filter(|p| depth(p) == best);
+        match (hits.next(), hits.next()) {
+            (Some(p), None) => Ok(p),
+            _ => Err(PathError::PickRoot(self.root_names())),
         }
     }
 
@@ -124,8 +176,10 @@ impl PathGuard {
             base.join(tail)
         } else if Path::new(input).is_absolute() {
             PathBuf::from(input)
+        } else if let [(_, base)] = self.roots.as_slice() {
+            base.join(input)
         } else {
-            self.roots[0].1.join(input)
+            self.pick_root(input, intent)?
         };
         let lexical = normalize(&candidate).ok_or(PathError::Outside)?;
 
@@ -313,6 +367,10 @@ mod tests {
     use crate::config::*;
 
     fn guard(dir: &Path) -> PathGuard {
+        guard_roots(dir, &["ws"])
+    }
+
+    fn guard_roots(dir: &Path, names: &[&str]) -> PathGuard {
         let cfg = Config {
             server: ServerConfig {
                 bind: "127.0.0.1:1".parse().unwrap(),
@@ -323,10 +381,13 @@ mod tests {
                 allowed_origins: vec![],
             },
             limits: Limits::default(),
-            workspace: vec![Root {
-                name: "ws".into(),
-                path: dir.join("ws"),
-            }],
+            workspace: names
+                .iter()
+                .map(|n| Root {
+                    name: (*n).into(),
+                    path: dir.join(n),
+                })
+                .collect(),
             deny: DenyConfig::default(),
             commands: vec![],
             oauth: OAuthConfig::default(),
@@ -420,6 +481,47 @@ mod tests {
         let (_t, g) = setup();
         let r = g.resolve("new/dir/file.txt", Intent::Create).unwrap();
         assert_eq!(r.rel, PathBuf::from("new/dir/file.txt"));
+    }
+
+    #[test]
+    fn several_roots_are_equal() {
+        let (t, _) = setup();
+        let b = t.path().join("b");
+        std::fs::create_dir_all(b.join("src")).unwrap();
+        std::fs::create_dir_all(b.join("docs")).unwrap();
+        std::fs::write(b.join("src/main.rs"), "").unwrap();
+        std::fs::write(b.join("only.txt"), "").unwrap();
+        let g = guard_roots(t.path(), &["ws", "b"]);
+        // Shown alike, with the root's name.
+        let r = g.resolve("@ws/src/main.rs", Intent::Existing).unwrap();
+        assert_eq!(r.display(&g), "@ws/src/main.rs");
+        assert_eq!(g.display(1, Path::new("")), "@b");
+        // A relative path goes to the one root that has it.
+        let r = g.resolve("only.txt", Intent::Existing).unwrap();
+        assert_eq!(r.display(&g), "@b/only.txt");
+        let r = g.resolve("docs/new.md", Intent::Create).unwrap();
+        assert_eq!(r.display(&g), "@b/docs/new.md");
+        // In both, or new in neither: the agent must say which.
+        for (p, i) in [
+            ("src/main.rs", Intent::Existing),
+            (".", Intent::Existing),
+            ("new.txt", Intent::Create),
+            ("src/new.rs", Intent::Create),
+        ] {
+            assert!(
+                matches!(g.resolve(p, i), Err(PathError::PickRoot(_))),
+                "{p}"
+            );
+        }
+        assert!(matches!(
+            g.resolve("nope.txt", Intent::Existing),
+            Err(PathError::NotFound)
+        ));
+        assert!(matches!(
+            g.resolve(".env", Intent::Existing),
+            Err(PathError::Denied)
+        ));
+        assert!(g.resolve("../outside.txt", Intent::Existing).is_err());
     }
 
     #[test]

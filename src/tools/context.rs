@@ -23,7 +23,7 @@ use serde::Deserialize;
 
 use super::{ToolError, ToolResult};
 use crate::config::ContextProfile;
-use crate::policy::path::Intent;
+use crate::policy::path::{Intent, Resolved};
 use crate::server::AppState;
 use crate::util::human_size;
 
@@ -268,8 +268,7 @@ impl<'a> Ctx<'a> {
         });
     }
 
-    fn project_entries(&self, path: &str, out: &mut Vec<Entry>) -> Result<(), ToolError> {
-        let r = self.app.guard.resolve(path, Intent::Existing)?;
+    fn project_entries(&self, r: Resolved, out: &mut Vec<Entry>) -> Result<(), ToolError> {
         let root = self.app.guard.roots()[r.root].1.clone();
         let target = if r.abs.is_dir() {
             r.abs.clone()
@@ -523,7 +522,10 @@ pub fn agent_context(app: &AppState, a: ContextArgs, client_id: &str) -> ToolRes
     }
     let mut entries = vec![];
     ctx.user_entries(&mut entries);
-    ctx.project_entries(a.path.as_deref().unwrap_or("."), &mut entries)?;
+    // Every root's project files when no dir is given and there are several.
+    for r in super::Scope::new(app, a.path.as_deref().unwrap_or("."))?.0 {
+        ctx.project_entries(r, &mut entries)?;
+    }
 
     let budget = app.cfg.limits.max_output_chars.saturating_sub(2500);
     let mut body = String::new();
