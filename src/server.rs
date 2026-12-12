@@ -287,7 +287,10 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    // Not "no-referrer": with it, browsers send `Origin: null` on the approval
+    // form's POST, which the origin check (rightly) refuses. "same-origin"
+    // still sends nothing to other sites, e.g. the redirect back to the client.
+    h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));

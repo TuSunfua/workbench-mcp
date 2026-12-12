@@ -736,7 +736,11 @@ impl Config {
 
     /// Issuer / public origin without trailing slash.
     pub fn public_origin(&self) -> String {
-        self.server.public_url.trim_end_matches('/').to_string()
+        // Browsers send the origin lowercased and without a default port.
+        match url::Url::parse(&self.server.public_url) {
+            Ok(u) => u.origin().ascii_serialization(),
+            Err(_) => self.server.public_url.trim_end_matches('/').to_string(),
+        }
     }
 
     pub fn resource_url(&self) -> String {
@@ -881,6 +885,17 @@ mod tests {
         };
         c.resolve(big);
         assert_eq!(c.max_concurrent_commands, 2);
+    }
+
+    #[test]
+    fn public_origin_matches_what_browsers_send() {
+        let mut c: Config = toml::from_str(
+            "[server]\npublic_url='https://MCP.Example.com:443/'\ndata_dir='/tmp/d'\n[[workspace]]\nname='w'\npath='/tmp'\n",
+        )
+        .unwrap();
+        assert_eq!(c.public_origin(), "https://mcp.example.com");
+        c.server.public_url = "https://mcp.example.com:8443".into();
+        assert_eq!(c.public_origin(), "https://mcp.example.com:8443");
     }
 
     #[test]
