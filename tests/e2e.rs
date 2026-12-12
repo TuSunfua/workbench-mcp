@@ -626,7 +626,7 @@ async fn command_timeout_and_paging() {
     )
     .await;
     assert!(!err);
-    assert!(txt.len() <= 24_000, "{}", txt.len());
+    assert!(txt.len() <= 40_000, "{}", txt.len());
     assert!(txt.contains("\n200000\n"), "tail is kept");
     let id = txt
         .split("read_output id=")
@@ -1191,7 +1191,11 @@ async fn commands_leave_nothing_behind() {
     assert!(!err, "{txt}");
     let lines: Vec<&str> = txt.lines().skip(1).collect();
     assert_eq!(lines[0], "0", "{txt}");
-    assert_eq!(lines[1], (4096u64 * 1024 * 1024 / 512).to_string(), "{txt}");
+    assert_eq!(
+        lines[1],
+        (16384u64 * 1024 * 1024 / 512).to_string(),
+        "{txt}"
+    );
     let nice = lines[2]
         .rsplit(')')
         .next()

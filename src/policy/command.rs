@@ -82,7 +82,10 @@ impl CommandPolicy {
                     }
                 }
             }
-            if let Some(bad) = args.iter().find(|a| denied(&c.rule.deny_args, a)) {
+            if let Some(bad) = args
+                .iter()
+                .find(|a| denied(&c.rule.deny_args, &c.rule.value_flags, a))
+            {
                 last_err = format!("argument '{bad}' is not allowed");
                 continue;
             }
@@ -132,10 +135,10 @@ impl CommandPolicy {
 /// Is `arg` one of the denied options, in any spelling the program accepts?
 /// Git (like most parse-options programs) takes unambiguous abbreviations of
 /// long options (`--no-veri`), `--opt=value`, attached short values (`-cX`)
-/// and bundled short flags (`-qan`), so all of those count as a match. This
-/// errs on the side of refusing: `-mnew` is refused if `-n` is denied (use
-/// `-m new`).
-fn denied(deny: &[String], arg: &str) -> bool {
+/// and bundled short flags (`-qan`), so all of those count as a match. A
+/// bundle ends at a non-letter or at one of `value_flags` (`-mnew` is
+/// `-m new` when `-m` takes a value).
+fn denied(deny: &[String], value_flags: &[String], arg: &str) -> bool {
     deny.iter().any(|d| {
         if let Some(name) = d.strip_prefix("--") {
             let Some(given) = arg.strip_prefix("--") else {
@@ -143,15 +146,20 @@ fn denied(deny: &[String], arg: &str) -> bool {
             };
             let given = given.split_once('=').map_or(given, |(n, _)| n);
             given == name || (given.len() >= 2 && name.starts_with(given))
-        } else if let Some(flag) = d.strip_prefix('-').filter(|f| f.len() == 1) {
+        } else if let Some(&[flag]) = d.strip_prefix('-').map(str::as_bytes) {
             let Some(group) = arg.strip_prefix('-').filter(|g| !g.starts_with('-')) else {
                 return false;
             };
-            // `-c`, `-cVALUE`, or `-qc`/`-qcVALUE` (a bundle up to the flag).
-            group.starts_with(flag)
-                || group
-                    .find(flag)
-                    .is_some_and(|i| group[..i].bytes().all(|b| b.is_ascii_alphabetic()))
+            for b in group.bytes() {
+                if b == flag {
+                    return true;
+                }
+                let takes_value = value_flags.iter().any(|v| v.as_bytes() == [b'-', b]);
+                if !b.is_ascii_alphabetic() || takes_value {
+                    return false;
+                }
+            }
+            false
         } else {
             arg == d
         }
@@ -227,9 +235,26 @@ mod tests {
                 &a(&["commit", "--no-verify", "-m", "x"])
             )
             .is_err());
-        assert!(p
-            .check(Mode::ReadWrite, "git", &a(&["log", "-ccore.x=y"]))
-            .is_err());
+        // Global options can only come before the subcommand, which must be
+        // first, so -c/-C/-n keep their per-command meanings.
+        for ok in [
+            &["log", "-c"][..],
+            &["diff", "-C"],
+            &["switch", "-c", "feat"],
+            &["add", "-n", "x"],
+            &["commit", "-mnew"],
+            &["commit", "-C", "HEAD"],
+        ] {
+            assert!(p.check(Mode::ReadWrite, "git", &a(ok)).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            &["commit", "-n", "-m", "x"][..],
+            &["commit", "-qn"],
+            &["merge", "--no-verify", "x"],
+            &["grep", "-Ocat", "x"],
+        ] {
+            assert!(p.check(Mode::ReadWrite, "git", &a(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -247,11 +272,17 @@ mod tests {
             "-cfoo",
             "-pc",
         ] {
-            assert!(denied(&d, arg), "{arg} should be denied");
+            assert!(denied(&d, &[], arg), "{arg} should be denied");
         }
         for arg in ["--name-only", "-m", "-q", "-mx", "--stat", "x-n", "---n"] {
-            assert!(!denied(&d, arg), "{arg} should pass");
+            assert!(!denied(&d, &[], arg), "{arg} should pass");
         }
+        // With -m taking a value, the rest of the bundle is its value.
+        let v = a(&["-m"]);
+        assert!(!denied(&d, &v, "-mnew"));
+        assert!(!denied(&d, &v, "-qmnew"));
+        assert!(denied(&d, &v, "-qnm"));
+        assert!(denied(&d, &[], "-mnew"));
     }
 
     #[test]

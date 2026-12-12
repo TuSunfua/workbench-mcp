@@ -196,20 +196,35 @@ Hoặc thủ công: `touch ~/.local/share/workbench-mcp/DISABLED` / `REVOKE`.
 
 **Chạy lệnh**
 - Không bao giờ dùng shell (không pipe, redirect, `$()`); chương trình được resolve đường dẫn tuyệt đối lúc khởi động.
-- Rule: chương trình + subcommand đầu tiên + `deny_args` (vd. git: chặn `-c`, `-C`, `--output`, `--git-dir`, `--work-tree`, `--no-index`, `--ext-diff`, `--upload-pack`, `--no-verify`/`-n`…). `deny_args` khớp mọi cách viết mà git chấp nhận: viết tắt (`--no-veri`), `--opt=giá trị`, giá trị dính liền (`-cX`) và cờ gộp (`-qan`). Cách này thiên về chặn nhầm: `-mnew` bị chặn khi `-n` bị cấm (viết `-m new`), và `git add -n` (dry run) cũng bị chặn. Chế độ read_only chỉ cho rule `read_only = true`.
+- Rule: chương trình + subcommand đầu tiên + `deny_args` (vd. git: chặn `--output`, `--git-dir`, `--work-tree`, `--no-index`, `--ext-diff`, `--textconv`, `--upload-pack`, `grep -O`, `--no-verify`, và `commit -n`). Tuỳ chọn toàn cục của git (`-c`, `-C`, `--git-dir`…) chỉ có tác dụng trước subcommand, mà subcommand luôn phải đứng đầu, nên chúng không lọt được; nhờ vậy `log -c`, `diff -C`, `switch -c`, `commit -C`, `add -n` vẫn dùng bình thường. `deny_args` khớp mọi cách viết mà git chấp nhận: viết tắt (`--no-veri`), `--opt=giá trị`, giá trị dính liền và cờ gộp (`-qan`); `value_flags` khai báo cờ ngắn nhận giá trị nên `-mnew` được hiểu là `-m new`. Chế độ read_only chỉ cho rule `read_only = true`.
+- Rule git mặc định (cho config mới tạo bằng `init`): đọc `status diff log show blame ls-files ls-tree rev-parse rev-list merge-base describe shortlog show-ref for-each-ref cat-file grep`; ghi `add commit restore switch checkout stash branch mv rm reset tag merge cherry-pick revert`. Không có `push`, `fetch`, `rebase`, `config`.
 - Đối số trông như path (tuyệt đối, `~`, có `..`) phải nằm trong workspace; đối số trỏ vào file trong deny list bị chặn.
 - Môi trường sạch (`env_clear`): chỉ `PATH`, `HOME`, `LANG`, vài biến tắt màu/pager, cộng `pass_env`/`env` bạn khai báo — biến bí mật của bạn không lọt vào lệnh.
 - stdin đóng, process group riêng. Cả group bị giết khi lệnh xong, khi quá timeout, khi client ngắt kết nối giữa chừng, và khi server nhận SIGTERM/Ctrl-C (server thoát ngay, không chờ lệnh). Không còn tiến trình mồ côi.
-- Mỗi lệnh chạy với `nice` 10 (không tranh CPU với máy bạn), không tạo core dump, mỗi file ghi tối đa 4 GB (`RLIMIT_FSIZE`); giới hạn bộ nhớ ảo (`RLIMIT_AS`) có thể bật bằng `command_max_memory_mb`.
-- Tối đa 4 lệnh song song, output giữ tối đa 8 MB/stream; kho output cho `read_output` giữ tối đa 32 lần chạy và 64 MB tổng.
+- Mỗi lệnh chạy với `nice` 10 (chỉ nhường CPU khi máy đang bận; máy rảnh thì build vẫn dùng hết nhân), không tạo core dump, mỗi file ghi tối đa 16 GB (`RLIMIT_FSIZE`); giới hạn bộ nhớ ảo (`RLIMIT_AS`) có thể bật bằng `command_max_memory_mb`.
+- Output giữ tối đa 8 MB/stream; kho output cho `read_output` giữ tối đa 32 lần chạy, tổng có trần cứng (mặc định RAM/128).
 
-**Tài nguyên**
-- Body 4 MB, 240 tool call/phút, output tối đa 24 000 ký tự/lần.
-- Tối đa 32 request HTTP cùng lúc (dư thì trả 503 ngay), mỗi request có hạn giờ (`max_command_timeout_secs` + 60 s).
-- Tối đa 8 tool file chạy cùng lúc, dư thì xếp hàng; runtime dùng 2–4 luồng worker, blocking pool tối đa 64 luồng, luồng rảnh tự thu sau 30 s.
-- `search` và `list_dir` có ngân sách 20 s mỗi lần duyệt; `search` dừng sau khi đọc 512 MB nội dung, `list_dir` dừng đếm sau 100 000 mục.
+**Tài nguyên** (mọi con số nằm trong mục `[limits]`, xem [`config.example.toml`](config.example.toml); `0` = tự tính theo CPU/RAM của máy, `workbench-mcp check` in giá trị đang dùng)
+
+Mặc định nhắm tới máy làm việc của dev: agent hiếm khi phải phân trang, thử lại hay bị từ chối, còn các trần cứng (RAM, đĩa, thời gian) vẫn chặn được thứ chạy mất kiểm soát.
+
+| Giới hạn | Mặc định | Ví dụ máy 4 nhân, 16 GB |
+|---|---|---|
+| Output mỗi tool call | 40 000 ký tự (~10k token) | |
+| `read_file` | 1 000 dòng nếu không chỉ định, tối đa 5 000 | |
+| File đọc/tìm, file ghi, body | 16 MB, 8 MB, 24 MB | |
+| Tool call/phút | 600 (`0` = không giới hạn) | |
+| Timeout lệnh | 300 s, tối đa 3 600 s | |
+| Lệnh song song | 1/nhân, 4–16; dư thì chờ tối đa 60 s | 4 |
+| Tool file song song | 4/nhân, 16–64; dư thì xếp hàng | 16 |
+| Request HTTP cùng lúc | 2 × (tool + lệnh) + 16; dư thì chờ 10 s rồi mới 503 | 56 |
+| Luồng runtime | 1/nhân, 2–8 (blocking pool = tool + 16, luồng rảnh thu sau 30 s) | 4 |
+| Kho output (trần RAM) | RAM/128, 64–256 MB | 128 MB |
+| `search` / `list_dir` | 60 s mỗi lần duyệt, `search` đọc tối đa 4 GB; `list_dir` dừng đếm ở 100 000 mục | |
+
+Đánh đổi: output mỗi lần lớn hơn thì ít lượt gọi hơn nhưng mỗi lượt tốn token hơn (agent vẫn chọn được `limit`). Xếp hàng thay vì từ chối làm agent chờ thêm một chút nhưng không tốn token thử lại. Trần kho output cao hơn thì `read_output` giữ được nhiều output lớn hơn, đổi lại RAM đỉnh cao hơn khi chạy nhiều lệnh in ra rất nhiều.
 - Đĩa: `audit.log` xoay vòng ở 10 MB (tối đa ~20 MB); `state.json` chỉ giữ 8 refresh token đã dùng mỗi kết nối và 10 kết nối mỗi client; bộ nhớ phiên chỉ ghi khi có thay đổi, lần đọc file chỉ được ghi nhận tối đa 1 lần/phút.
-- Đo tải (24 search song song + 36 lệnh in 20 MB): RAM đỉnh 163 MB (bản cũ 382 MB), còn lại 135 MB (bản cũ 369 MB).
+- Đo tải (24 search song song + 36 lệnh in 20 MB): search xong trong ~0,53 s (bản giới hạn chặt 1,54 s, bản gốc 0,54 s), RAM đỉnh ~200 MB (bản giới hạn chặt 163 MB, bản gốc 382 MB). Lúc rảnh vẫn ~7 MB, 5 luồng.
 
 ## Mô hình mối đe doạ (đọc kỹ)
 
@@ -236,7 +251,7 @@ Không chống được — hãy tự cân nhắc:
 ## Phát triển
 
 ```bash
-cargo test                       # 42 unit test + 9 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, dọn tiến trình, kill switch)
+cargo test                       # 43 unit test + 9 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, dọn tiến trình, kill switch)
 cargo clippy --all-targets -- -D warnings
 RUST_LOG=workbench_mcp=debug workbench-mcp serve
 ```

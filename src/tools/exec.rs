@@ -17,6 +17,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use super::{ToolError, ToolResult};
 use crate::policy::path::Intent;
 use crate::server::AppState;
+
+/// How long a command waits for a free slot before it is refused.
+const COMMAND_QUEUE_WAIT: Duration = Duration::from_secs(60);
 use crate::util::{ceil_boundary, floor_boundary};
 
 pub struct Captured {
@@ -219,9 +222,14 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
         .unwrap_or(lim.command_timeout_secs)
         .clamp(1, lim.max_command_timeout_secs);
 
-    let _permit = match app.cmd_sem.try_acquire() {
-        Ok(p) => p,
-        Err(_) => return Err(ToolError::msg("too many commands running; retry shortly")),
+    // Wait for a slot rather than fail: a refusal costs the agent a retry.
+    let Ok(Ok(_permit)) = tokio::time::timeout(COMMAND_QUEUE_WAIT, app.cmd_sem.acquire()).await
+    else {
+        return Err(ToolError::msg(format!(
+            "all {} command slots stayed busy for {}s; retry later",
+            lim.max_concurrent_commands,
+            COMMAND_QUEUE_WAIT.as_secs()
+        )));
     };
 
     let mut cmd = tokio::process::Command::new(&rule.exe);

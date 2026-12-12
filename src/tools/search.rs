@@ -38,9 +38,6 @@ pub struct SearchArgs {
     files_only: bool,
 }
 
-/// Stop a search after reading this much file content.
-const MAX_SCAN_BYTES: u64 = 512 * 1024 * 1024;
-
 pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
     if a.pattern.is_empty() {
         return Err(ToolError::msg("pattern is empty"));
@@ -70,6 +67,7 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
     let max = a.max_results.unwrap_or(100).clamp(1, 2000);
     let budget = app.cfg.limits.max_output_chars.saturating_sub(300);
     let max_file = app.cfg.limits.max_file_bytes;
+    let max_scan = app.cfg.limits.search_scan_mb.saturating_mul(1024 * 1024);
 
     let mut out = String::new();
     let mut matches = 0usize;
@@ -98,7 +96,7 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
                 continue;
             }
         }
-        if scanned > MAX_SCAN_BYTES || std::time::Instant::now() > deadline {
+        if scanned > max_scan || std::time::Instant::now() > deadline {
             budget_hit = true;
             break;
         }

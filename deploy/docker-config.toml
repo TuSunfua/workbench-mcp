@@ -8,14 +8,29 @@ mode = "read_only"
 name = "workspace"
 path = "/workspace"
 
+# Global git options (-c, -C, --git-dir, --work-tree…) only work before the
+# subcommand, and the subcommand must come first, so they cannot be passed.
+# That frees -c/-C for their per-command meanings (log -c, diff -C,
+# switch -c, commit -C). The long forms stay denied as a belt-and-braces.
+
 [[command]]
 program = "git"
 read_only = true
-subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog"]
-deny_args = ["--output", "--ext-diff", "--textconv", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-index"]
+subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "ls-tree", "rev-parse", "rev-list", "merge-base", "describe", "shortlog", "show-ref", "for-each-ref", "cat-file", "grep"]
+deny_args = ["--output", "--ext-diff", "--textconv", "--filters", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-index", "--open-files-in-pager", "-O"]
 
 [[command]]
 program = "git"
 read_only = false
-subcommands = ["add", "commit", "restore", "switch", "checkout", "stash", "branch", "mv", "rm"]
-deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-verify"]
+subcommands = ["add", "restore", "switch", "checkout", "stash", "branch", "mv", "rm", "reset", "tag", "merge", "cherry-pick", "revert"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify"]
+
+# commit has its own rule because there -n means --no-verify (skip hooks),
+# while add/mv/rm -n is a harmless dry run. value_flags lists short options
+# that take a value, so `-mnew` reads as `-m new`, not as a bundle with -n.
+[[command]]
+program = "git"
+read_only = false
+subcommands = ["commit"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify", "-n"]
+value_flags = ["-m", "-F", "-C", "-c", "-t"]

@@ -22,25 +22,30 @@ path = "~/code"
 # path = "~/work/ct-universe"
 
 [limits]
-max_output_chars = 24000       # hard cap per tool result (token budget)
-default_read_lines = 400
-max_read_lines = 2000
-max_file_bytes = 4194304       # files above this are not read/searched
-max_write_bytes = 2097152
-request_body_bytes = 4194304
-tool_calls_per_minute = 240
-command_timeout_secs = 120
-max_command_timeout_secs = 900
-max_concurrent_commands = 4
+# Sized for a developer workstation: an agent should rarely page, retry or be
+# refused. 0 = auto (sized from this machine's CPUs/RAM at startup);
+# `workbench-mcp check` prints the values in effect.
+max_output_chars = 40000       # per tool result (~10k tokens); bigger = fewer calls, more tokens each
+default_read_lines = 1000      # read_file without a limit
+max_read_lines = 5000
+max_file_bytes = 16777216      # 16 MiB: files above this are not read/searched
+max_write_bytes = 8388608      # 8 MiB
+request_body_bytes = 25165824  # 24 MiB, must exceed max_write_bytes (JSON escaping)
+tool_calls_per_minute = 600    # 0 = no limit
+command_timeout_secs = 300
+max_command_timeout_secs = 3600
+max_concurrent_commands = 0    # auto: 1 per CPU (4-16); more wait up to 60 s
 capture_bytes = 8388608        # per stream, kept in memory for read_output
 output_store_entries = 32
-output_store_bytes = 67108864  # total for stored outputs (64 MiB)
-max_concurrent_tools = 8       # file tools at once; more wait
-max_inflight_requests = 32     # HTTP requests at once; more get 503
-walk_budget_secs = 20          # time budget for one search / list_dir walk
-command_nice = 10              # commands run at lower CPU priority (0-19)
+output_store_bytes = 0         # auto: RAM/128 (64-256 MiB); hard cap for stored outputs
+max_concurrent_tools = 0       # auto: 4 per CPU (16-64); more wait
+max_inflight_requests = 0      # auto: 2 x (tools + commands) + 16; more wait 10 s, then 503
+runtime_threads = 0            # auto: 1 per CPU (2-8)
+walk_budget_secs = 60          # time budget for one search / list_dir walk
+search_scan_mb = 4096          # bytes one search may read
+command_nice = 10              # lower CPU priority (0-19); costs nothing on an idle machine
 command_max_memory_mb = 0      # RLIMIT_AS per command process (0 = off)
-command_max_file_mb = 4096     # RLIMIT_FSIZE: largest file a command may write
+command_max_file_mb = 16384    # RLIMIT_FSIZE: largest file a command may write (0 = off)
 
 [deny]
 # The built-in list (.env*, .git/, .ssh/, keys, *.pem, *.tfstate, credentials…)
@@ -104,17 +109,32 @@ recall_chars = 1800  # size of the default recall list
 # WARNING: build tools (cargo, npm, make, python, go test…) run project code
 # with your user's rights. See README "Threat model".
 
+# Global git options (-c, -C, --git-dir, --work-tree…) only work before the
+# subcommand, and the subcommand must come first, so they cannot be passed.
+# That frees -c/-C for their per-command meanings (log -c, diff -C,
+# switch -c, commit -C). The long forms stay denied as a belt-and-braces.
+
 [[command]]
 program = "git"
 read_only = true
-subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog"]
-deny_args = ["--output", "--ext-diff", "--textconv", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-index"]
+subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "ls-tree", "rev-parse", "rev-list", "merge-base", "describe", "shortlog", "show-ref", "for-each-ref", "cat-file", "grep"]
+deny_args = ["--output", "--ext-diff", "--textconv", "--filters", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-index", "--open-files-in-pager", "-O"]
 
 [[command]]
 program = "git"
 read_only = false
-subcommands = ["add", "commit", "restore", "switch", "checkout", "stash", "branch", "mv", "rm"]
-deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-verify", "-n"]
+subcommands = ["add", "restore", "switch", "checkout", "stash", "branch", "mv", "rm", "reset", "tag", "merge", "cherry-pick", "revert"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify"]
+
+# commit has its own rule because there -n means --no-verify (skip hooks),
+# while add/mv/rm -n is a harmless dry run. value_flags lists short options
+# that take a value, so `-mnew` reads as `-m new`, not as a bundle with -n.
+[[command]]
+program = "git"
+read_only = false
+subcommands = ["commit"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify", "-n"]
+value_flags = ["-m", "-F", "-C", "-c", "-t"]
 
 # [[command]]
 # program = "cargo"

@@ -21,6 +21,9 @@ use crate::policy::path::PathGuard;
 use crate::ratelimit::Window;
 use crate::tools::exec::OutputStore;
 
+/// How long a request waits for a free slot before it gets 503.
+const REQUEST_QUEUE_WAIT: Duration = Duration::from_secs(10);
+
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub guard: PathGuard,
@@ -66,11 +69,12 @@ pub fn revoke_file(data_dir: &Path) -> PathBuf {
 
 impl AppState {
     pub fn new(
-        cfg: Config,
+        mut cfg: Config,
         secrets: Secrets,
         config_path: Option<&Path>,
         persist: bool,
     ) -> anyhow::Result<App> {
+        cfg.limits.resolve(crate::config::Machine::detect());
         let dd = cfg.server.data_dir.clone();
         let guard = PathGuard::new(&cfg, config_path)?;
         for (name, root) in guard.roots() {
@@ -113,12 +117,18 @@ impl AppState {
             store,
             secrets: Arc::new(secrets),
             audit: Audit::new(dd.join("audit.log")),
-            tool_rate: Window::new(lim.tool_calls_per_minute, Duration::from_secs(60)),
+            tool_rate: Window::new(
+                match lim.tool_calls_per_minute {
+                    0 => u32::MAX,
+                    n => n,
+                },
+                Duration::from_secs(60),
+            ),
             login_failures: Window::new(o.max_login_failures, Duration::from_secs(900)),
             registrations: Window::new(o.registrations_per_hour, Duration::from_secs(3600)),
             token_rate: Window::new(120, Duration::from_secs(60)),
             outputs: OutputStore::new(lim.output_store_entries, lim.output_store_bytes),
-            cmd_sem: Semaphore::new(lim.max_concurrent_commands.max(1)),
+            cmd_sem: Semaphore::new(lim.max_concurrent_commands),
             tool_sem: Semaphore::new(lim.max_concurrent_tools),
             req_sem: Semaphore::new(lim.max_inflight_requests),
             procs: crate::tools::exec::ProcRegistry::default(),
@@ -219,7 +229,9 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
         app.audit.log("revoke_all", json!({}));
         tracing::warn!("all tokens revoked");
     }
-    let Ok(_permit) = app.req_sem.try_acquire() else {
+    // A short burst queues for a moment; only a sustained flood gets 503.
+    let Ok(Ok(_permit)) = tokio::time::timeout(REQUEST_QUEUE_WAIT, app.req_sem.acquire()).await
+    else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "5")],

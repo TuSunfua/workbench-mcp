@@ -102,7 +102,7 @@ const DEFS: &[Def] = &[
         schema: || json!({"type":"object","required":["path"],"properties":{
             "path":{"type":"string"},
             "offset":{"type":"integer","description":"first line, 1-based, default 1"},
-            "limit":{"type":"integer","description":"lines, default 400"},
+            "limit":{"type":"integer","description":"lines; default and max are in server_info"},
             "line_numbers":{"type":"boolean","description":"default true"}}}),
     },
     Def {
@@ -253,6 +253,7 @@ pub fn server_info(app: &AppState) -> String {
     }
     s.push_str("commands:\n");
     s.push_str(&app.policy.describe(app.cfg.server.mode));
+    s.push_str(&app.cfg.limits.summary());
     s.push_str("secrets (.env, keys, .git internals…) are hidden from file tools.\n");
     s
 }

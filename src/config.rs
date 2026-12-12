@@ -58,35 +58,54 @@ pub struct ServerConfig {
     pub allowed_origins: Vec<String>,
 }
 
+/// Every throughput knob in one place. Defaults are sized for a developer
+/// workstation: generous enough that an agent rarely pages, retries or gets
+/// refused, while the hard caps (memory, disk, time) still stop a runaway.
+/// Fields marked "0 = auto" are sized from the machine's CPUs and RAM at
+/// startup (see [`Machine`]); `workbench-mcp check` prints the result.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
-    /// Hard cap on the text returned by any tool call (characters).
+    /// Cap on the text returned by one tool call (characters, ~4 per token).
     pub max_output_chars: usize,
+    /// Lines `read_file` returns when the agent gives no limit.
     pub default_read_lines: usize,
     pub max_read_lines: usize,
     /// Files bigger than this are not read or searched.
     pub max_file_bytes: u64,
     pub max_write_bytes: usize,
+    /// Must be well above `max_write_bytes`: JSON escaping can double a file.
     pub request_body_bytes: usize,
+    /// Tool calls per minute across all clients (0 = no limit).
     pub tool_calls_per_minute: u32,
     pub command_timeout_secs: u64,
     pub max_command_timeout_secs: u64,
+    /// Commands running at once (0 = auto: one per CPU, 4-16). More wait
+    /// up to a minute for a free slot instead of failing.
     pub max_concurrent_commands: usize,
     /// Per-stream capture cap for command output kept in memory.
     pub capture_bytes: usize,
     /// How many full command outputs are kept for `read_output`.
     pub output_store_entries: usize,
-    /// Total bytes those stored outputs may use (oldest dropped first).
+    /// Total bytes those stored outputs may use, oldest dropped first
+    /// (0 = auto: RAM/128, 64-256 MiB). The hard memory cap for outputs.
     pub output_store_bytes: usize,
-    /// File tools (read, search, list, patch…) running at once; more wait.
+    /// File tools (read, search, list, patch…) running at once; more wait
+    /// (0 = auto: 4 per CPU, 16-64).
     pub max_concurrent_tools: usize,
-    /// HTTP requests handled at once; more get 503 right away.
+    /// HTTP requests handled at once; more wait up to 10 s, then get 503
+    /// (0 = auto: twice the tool and command slots, plus 16).
     pub max_inflight_requests: usize,
+    /// Async worker threads (0 = auto: one per CPU, 2-8). File tools and
+    /// commands do not use these, so few are needed.
+    pub runtime_threads: usize,
     /// Wall-clock budget for one directory walk (search, list_dir).
     pub walk_budget_secs: u64,
-    /// Scheduling priority of commands (`nice`, 0-19); builds then never
-    /// starve your desktop or the server itself.
+    /// Bytes one search may read before it stops, in MiB.
+    pub search_scan_mb: u64,
+    /// Scheduling priority of commands (`nice`, 0-19). It only matters when
+    /// the CPU is contended: an idle machine still gives a build every core,
+    /// while a busy one keeps your desktop and the server responsive.
     pub command_nice: i32,
     /// Address-space limit per command process in MiB (`RLIMIT_AS`, 0 = off).
     /// Off by default: compilers and JIT runtimes reserve far more virtual
@@ -99,26 +118,95 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_output_chars: 24_000,
-            default_read_lines: 400,
-            max_read_lines: 2_000,
-            max_file_bytes: 4 * 1024 * 1024,
-            max_write_bytes: 2 * 1024 * 1024,
-            request_body_bytes: 4 * 1024 * 1024,
-            tool_calls_per_minute: 240,
-            command_timeout_secs: 120,
-            max_command_timeout_secs: 900,
-            max_concurrent_commands: 4,
-            capture_bytes: 8 * 1024 * 1024,
+            max_output_chars: 40_000,
+            default_read_lines: 1_000,
+            max_read_lines: 5_000,
+            max_file_bytes: 16 * MIB as u64,
+            max_write_bytes: 8 * MIB,
+            request_body_bytes: 24 * MIB,
+            tool_calls_per_minute: 600,
+            command_timeout_secs: 300,
+            max_command_timeout_secs: 3600,
+            max_concurrent_commands: 0,
+            capture_bytes: 8 * MIB,
             output_store_entries: 32,
-            output_store_bytes: 64 * 1024 * 1024,
-            max_concurrent_tools: 8,
-            max_inflight_requests: 32,
-            walk_budget_secs: 20,
+            output_store_bytes: 0,
+            max_concurrent_tools: 0,
+            max_inflight_requests: 0,
+            runtime_threads: 0,
+            walk_budget_secs: 60,
+            search_scan_mb: 4096,
             command_nice: 10,
             command_max_memory_mb: 0,
-            command_max_file_mb: 4096,
+            command_max_file_mb: 16 * 1024,
         }
+    }
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// The CPUs and RAM this process may use (cgroup limits included), for
+/// sizing the limits left at 0.
+#[derive(Debug, Clone, Copy)]
+pub struct Machine {
+    pub cpus: usize,
+    pub ram_mb: u64,
+}
+
+impl Machine {
+    pub fn detect() -> Self {
+        let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("MemTotal:")?
+                    .trim()
+                    .strip_suffix("kB")?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+        });
+        // "max" (no limit) does not parse and is ignored.
+        let cgroup = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let ram_mb = match (total.map(|kb| kb / 1024), cgroup.map(|b| b / MIB as u64)) {
+            (Some(t), Some(c)) => t.min(c),
+            (t, c) => t.or(c).unwrap_or(4096),
+        };
+        Self { cpus, ram_mb }
+    }
+}
+
+impl Limits {
+    /// Replace every 0 ("auto") with a value sized for `m`.
+    pub fn resolve(&mut self, m: Machine) {
+        fn auto(v: &mut usize, x: usize) {
+            if *v == 0 {
+                *v = x;
+            }
+        }
+        auto(&mut self.max_concurrent_commands, m.cpus.clamp(4, 16));
+        auto(&mut self.max_concurrent_tools, (m.cpus * 4).clamp(16, 64));
+        let slots = self.max_concurrent_commands + self.max_concurrent_tools;
+        auto(&mut self.max_inflight_requests, 2 * slots + 16);
+        auto(&mut self.runtime_threads, m.cpus.clamp(2, 8));
+        let ram_share = usize::try_from((m.ram_mb / 128).clamp(64, 256)).unwrap_or(64);
+        auto(&mut self.output_store_bytes, ram_share * MIB);
+    }
+
+    /// One line for `server_info`, so agents size their calls right.
+    pub fn summary(&self) -> String {
+        format!(
+            "limits: output {} chars/call, read_file {} lines by default (max {}), \
+             {} commands at once, command timeout {}s (max {}s)\n",
+            self.max_output_chars,
+            self.default_read_lines,
+            self.max_read_lines,
+            self.max_concurrent_commands,
+            self.command_timeout_secs,
+            self.max_command_timeout_secs
+        )
     }
 }
 
@@ -209,6 +297,10 @@ pub struct CommandRule {
     /// Arguments refused anywhere in the argv. `--foo` also blocks `--foo=...`.
     #[serde(default)]
     pub deny_args: Vec<String>,
+    /// Short options that take a value (`-m`): in a bundle like `-mnew` the
+    /// rest is that value, so it is not checked against `deny_args`.
+    #[serde(default)]
+    pub value_flags: Vec<String>,
     /// Allowed in `read_only` mode too.
     #[serde(default)]
     pub read_only: bool,
@@ -580,8 +672,11 @@ impl Config {
         if !(0..=19).contains(&l.command_nice) {
             bail!("limits.command_nice must be 0-19");
         }
-        if l.max_concurrent_tools == 0 || l.max_inflight_requests == 0 || l.walk_budget_secs == 0 {
-            bail!("limits.max_concurrent_tools, max_inflight_requests and walk_budget_secs must be > 0");
+        if l.walk_budget_secs == 0 || l.search_scan_mb == 0 || l.default_read_lines == 0 {
+            bail!("limits.walk_budget_secs, search_scan_mb and default_read_lines must be > 0");
+        }
+        if l.request_body_bytes <= l.max_write_bytes {
+            bail!("limits.request_body_bytes must be larger than max_write_bytes");
         }
         for u in &self.oauth.allowed_redirect_uris {
             let p = url::Url::parse(u).with_context(|| format!("oauth redirect {u}"))?;
@@ -670,17 +765,32 @@ pub const DEFAULT_COMMANDS_TOML: &str = r#"# ---- Command allowlist ------------
 # enable them for repos you trust, ideally with the server running as a
 # dedicated user or in Docker (see README "Threat model").
 
+# Global git options (-c, -C, --git-dir, --work-tree…) only work before the
+# subcommand, and the subcommand must come first, so they cannot be passed.
+# That frees -c/-C for their per-command meanings (log -c, diff -C,
+# switch -c, commit -C). The long forms stay denied as a belt-and-braces.
+
 [[command]]
 program = "git"
 read_only = true
-subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "rev-parse", "describe", "shortlog"]
-deny_args = ["--output", "--ext-diff", "--textconv", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-index"]
+subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "ls-tree", "rev-parse", "rev-list", "merge-base", "describe", "shortlog", "show-ref", "for-each-ref", "cat-file", "grep"]
+deny_args = ["--output", "--ext-diff", "--textconv", "--filters", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-index", "--open-files-in-pager", "-O"]
 
 [[command]]
 program = "git"
 read_only = false
-subcommands = ["add", "commit", "restore", "switch", "checkout", "stash", "branch", "mv", "rm"]
-deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-verify", "-n"]
+subcommands = ["add", "restore", "switch", "checkout", "stash", "branch", "mv", "rm", "reset", "tag", "merge", "cherry-pick", "revert"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify"]
+
+# commit has its own rule because there -n means --no-verify (skip hooks),
+# while add/mv/rm -n is a harmless dry run. value_flags lists short options
+# that take a value, so `-mnew` reads as `-m new`, not as a bundle with -n.
+[[command]]
+program = "git"
+read_only = false
+subcommands = ["commit"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify", "-n"]
+value_flags = ["-m", "-F", "-C", "-c", "-t"]
 
 # [[command]]
 # program = "cargo"
@@ -701,7 +811,49 @@ mod tests {
             r.path = expand(&r.path);
         }
         cfg.validate().unwrap();
-        assert_eq!(cfg.commands.len(), 2);
+        assert_eq!(cfg.commands.len(), 3);
+    }
+
+    #[test]
+    fn auto_limits_scale_with_the_machine() {
+        let small = Machine {
+            cpus: 2,
+            ram_mb: 2048,
+        };
+        let big = Machine {
+            cpus: 32,
+            ram_mb: 128 * 1024,
+        };
+        let mut a = Limits::default();
+        a.resolve(small);
+        assert_eq!(
+            (
+                a.max_concurrent_commands,
+                a.max_concurrent_tools,
+                a.runtime_threads
+            ),
+            (4, 16, 2)
+        );
+        assert_eq!(a.max_inflight_requests, 2 * (4 + 16) + 16);
+        assert_eq!(a.output_store_bytes, 64 * MIB);
+        let mut b = Limits::default();
+        b.resolve(big);
+        assert_eq!(
+            (
+                b.max_concurrent_commands,
+                b.max_concurrent_tools,
+                b.runtime_threads
+            ),
+            (16, 64, 8)
+        );
+        assert_eq!(b.output_store_bytes, 256 * MIB);
+        // An explicit value is kept.
+        let mut c = Limits {
+            max_concurrent_commands: 2,
+            ..Limits::default()
+        };
+        c.resolve(big);
+        assert_eq!(c.max_concurrent_commands, 2);
     }
 
     #[test]
