@@ -53,6 +53,25 @@ enum Cmd {
     Disable,
     /// Turn the kill switch off.
     Enable,
+    /// Look at or clear what connected agents remember about their sessions.
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// One line per connected client (book).
+    List,
+    /// Every session in one book.
+    Show { book: String },
+    /// Delete one book, or every book with --all.
+    Clear {
+        book: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -121,6 +140,10 @@ fn main() -> Result<()> {
             println!("Kill switch ON: every request is refused until `workbench-mcp enable`.");
             Ok(())
         }
+        Cmd::Memory { cmd } => {
+            let cfg = Config::load(&config_path)?;
+            memory_cmd(&cfg.server.data_dir.join("memory"), cmd)
+        }
         Cmd::Enable => {
             let cfg = Config::load(&config_path)?;
             let f = server::disable_file(&cfg.server.data_dir);
@@ -128,6 +151,62 @@ fn main() -> Result<()> {
                 std::fs::remove_file(f)?;
             }
             println!("Kill switch OFF.");
+            Ok(())
+        }
+    }
+}
+
+fn memory_cmd(dir: &std::path::Path, cmd: MemoryCmd) -> Result<()> {
+    use workbench_mcp::memory::{detail, fmt_time, MemoryStore};
+    let books = MemoryStore::list_books(dir);
+    let valid = |b: &str| b.len() == 16 && b.chars().all(|c| c.is_ascii_hexdigit());
+    match cmd {
+        MemoryCmd::List => {
+            if books.is_empty() {
+                println!("No session memory stored.");
+            }
+            for (id, b) in &books {
+                let last = b.sessions.iter().map(|s| s.updated).max().unwrap_or(0);
+                println!(
+                    "{id}  {:<30}  {} session(s), last {} UTC  [{}]",
+                    b.label,
+                    b.sessions.len(),
+                    fmt_time(last),
+                    b.key.split(':').next().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        MemoryCmd::Show { book } => {
+            let Some((_, b)) = books.iter().find(|(id, _)| *id == book) else {
+                bail!("no book {book}; see `workbench-mcp memory list`");
+            };
+            println!("{} ({} sessions)\n", b.label, b.sessions.len());
+            let mut s = b.sessions.clone();
+            s.sort_by_key(|s| std::cmp::Reverse(s.updated));
+            for x in &s {
+                println!("{}", detail(x));
+            }
+            Ok(())
+        }
+        MemoryCmd::Clear { book, all } => {
+            let targets: Vec<String> = match (book, all) {
+                (_, true) => books.iter().map(|(id, _)| id.clone()).collect(),
+                (Some(b), false) if valid(&b) => vec![b],
+                (Some(b), false) => {
+                    bail!("'{b}' is not a book id; see `workbench-mcp memory list`")
+                }
+                (None, false) => bail!("give a book id or --all"),
+            };
+            let mut n = 0;
+            for id in targets {
+                let p = dir.join(format!("{id}.json"));
+                if p.exists() {
+                    std::fs::remove_file(&p)?;
+                    n += 1;
+                }
+            }
+            println!("Cleared {n} book(s).");
             Ok(())
         }
     }

@@ -891,3 +891,180 @@ async fn redirect_allowlist_and_cimd() {
     );
     assert_eq!(register(&e, REDIRECT).await, StatusCode::CREATED);
 }
+
+async fn mcp_raw(
+    e: &Env,
+    token: &str,
+    sid: Option<&str>,
+    body: Value,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut r = req("POST", "/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if let Some(s) = sid {
+        r = r.header("mcp-session-id", s);
+    }
+    send(&e.app, r.body(Body::from(body.to_string())).unwrap()).await
+}
+
+async fn stool(e: &Env, token: &str, sid: &str, name: &str, args: Value) -> (String, bool) {
+    let (s, _, b) = mcp_raw(
+        e,
+        token,
+        Some(sid),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    (
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        v["result"]["isError"].as_bool().unwrap_or(false),
+    )
+}
+
+async fn init(e: &Env, token: &str) -> String {
+    let (s, h, b) = mcp_raw(
+        e,
+        token,
+        None,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code"}}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    h.get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn session_memory_flow() {
+    let e = setup();
+    let (_, a1, _) = connect(&e, 0).await;
+    let (_, a2, _) = connect(&e, 1).await;
+
+    // Session 1: a write is recorded automatically, then the agent saves a note.
+    let s1 = init(&e, &a1).await;
+    let (t, _) = stool(&e, &a1, &s1, "session_memory", json!({})).await;
+    assert!(
+        t.contains("0 session(s)") && t.contains("no entry yet"),
+        "{t}"
+    );
+    let (_, err) = stool(
+        &e,
+        &a1,
+        &s1,
+        "edit_file",
+        json!({"path":"src/lib.rs","edits":[{"old_string":"hello\"","new_string":"hi\""}]}),
+    )
+    .await;
+    assert!(!err);
+    let (t, err) = stool(
+        &e,
+        &a1,
+        &s1,
+        "session_memory",
+        json!({"action":"save","title":"Greeting change","summary":"Changed hello to hi. api_key: sk-ant-abcdefghijklmnopqrstuvwxyz","open":["add a test"]}),
+    )
+    .await;
+    assert!(!err && t.contains("#1"), "{t}");
+
+    // Session 2 of the same client sees it compactly; another client does not.
+    let s2 = init(&e, &a1).await;
+    assert_ne!(s1, s2);
+    let (t, _) = stool(&e, &a1, &s2, "session_memory", json!({})).await;
+    assert!(
+        t.contains("#1 ") && t.contains("Greeting change") && t.contains("1 files changed"),
+        "{t}"
+    );
+    assert!(t.contains("#1 add a test"), "{t}");
+    let (t, _) = stool(
+        &e,
+        &a1,
+        &s2,
+        "session_memory",
+        json!({"action":"get","id":1}),
+    )
+    .await;
+    assert!(t.contains("changed via tools: src/lib.rs"), "{t}");
+    assert!(!t.contains("sk-ant-abc"), "secret stored: {t}");
+
+    let s3 = init(&e, &a2).await;
+    let (t, _) = stool(&e, &a2, &s3, "session_memory", json!({})).await;
+    assert!(t.contains("0 session(s)"), "{t}");
+    let (t, err) = stool(
+        &e,
+        &a2,
+        &s3,
+        "session_memory",
+        json!({"action":"get","id":1}),
+    )
+    .await;
+    assert!(err && t.contains("no session #1"), "{t}");
+
+    // A session id cannot be used by another client.
+    let (s, _, _) = mcp_raw(
+        &e,
+        &a2,
+        Some(&s1),
+        json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Stored privately, without the secret.
+    let dir = e.data.join("memory");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+    assert_eq!(files.len(), 1);
+    let meta = files[0].metadata().unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let raw = std::fs::read_to_string(files[0].path()).unwrap();
+    assert!(
+        !raw.contains("sk-ant-abc") && !raw.contains("\"hi\""),
+        "{raw}"
+    );
+
+    // Memory files are not reachable through file tools.
+    let (t, err) = stool(
+        &e,
+        &a1,
+        &s2,
+        "read_file",
+        json!({"path": files[0].path().to_str().unwrap()}),
+    )
+    .await;
+    assert!(err, "{t}");
+
+    // DELETE ends the session; forget clears the book.
+    let (s, _, _) = send(
+        &e.app,
+        req("DELETE", "/mcp")
+            .header("authorization", format!("Bearer {a1}"))
+            .header("mcp-session-id", &s2)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (t, _) = stool(
+        &e,
+        &a1,
+        &s1,
+        "session_memory",
+        json!({"action":"forget","all":true}),
+    )
+    .await;
+    assert!(t.contains("forgot 1"), "{t}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}

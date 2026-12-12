@@ -36,6 +36,10 @@ pub struct AppState {
     pub cmd_sem: Semaphore,
     /// MCP `clientInfo.name` per OAuth client, for picking a context profile.
     pub client_info: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// Session notes per client (`session_memory`).
+    pub memory: crate::memory::MemoryStore,
+    /// MCP session id -> (OAuth client id, last seen).
+    pub mcp_sessions: std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     disable_file: PathBuf,
@@ -113,6 +117,11 @@ impl AppState {
             outputs: OutputStore::new(lim.output_store_entries),
             cmd_sem: Semaphore::new(lim.max_concurrent_commands.max(1)),
             client_info: Default::default(),
+            memory: crate::memory::MemoryStore::new(
+                persist.then_some(dd.as_path()),
+                cfg.memory.clone(),
+            )?,
+            mcp_sessions: Default::default(),
             allowed_hosts,
             allowed_origins,
             disable_file: disable_file(&dd),
@@ -129,7 +138,7 @@ pub fn router(app: App) -> Router {
             "/mcp",
             post(crate::mcp::handle)
                 .get(method_not_allowed)
-                .delete(method_not_allowed),
+                .delete(crate::mcp::end_session),
         )
         .route(
             "/.well-known/oauth-protected-resource",

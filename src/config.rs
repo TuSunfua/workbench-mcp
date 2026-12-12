@@ -34,6 +34,8 @@ pub struct Config {
     pub oauth: OAuthConfig,
     #[serde(default)]
     pub context: ContextConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -253,6 +255,43 @@ impl Default for ContextConfig {
             max_file_bytes: 64 * 1024,
             default_profile: "generic".into(),
             profiles: BTreeMap::new(),
+        }
+    }
+}
+
+/// Who shares a session-memory book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    /// One book per OAuth client (each connector / app registration). Safest.
+    Client,
+    /// One book per agent profile (e.g. Claude Code and claude.ai share "claude").
+    Agent,
+}
+
+/// `session_memory` tool: short notes each connected agent keeps about its
+/// own past sessions, stored in `data_dir/memory/` (0600). Never file contents.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MemoryConfig {
+    pub enabled: bool,
+    pub scope: MemoryScope,
+    /// Oldest sessions are dropped beyond this many per book.
+    pub max_sessions: usize,
+    /// Sessions not updated for this many days are dropped (0 = keep).
+    pub max_age_days: u64,
+    /// Size of the recall list an agent gets by default.
+    pub recall_chars: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scope: MemoryScope::Client,
+            max_sessions: 50,
+            max_age_days: 90,
+            recall_chars: 1800,
         }
     }
 }
@@ -543,6 +582,13 @@ impl Config {
                     );
                 }
             }
+        }
+        let m = &self.memory;
+        if m.max_sessions == 0 || m.max_sessions > 1000 {
+            bail!("memory.max_sessions must be 1..=1000");
+        }
+        if !(300..=20_000).contains(&m.recall_chars) {
+            bail!("memory.recall_chars must be 300..=20000");
         }
         for c in &self.commands {
             if c.program.is_empty() || c.program.contains('/') {

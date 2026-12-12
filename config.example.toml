@@ -79,6 +79,17 @@ default_profile = "generic"   # AGENTS.md only
 # project_files = ["AGENTS.md", ".myagent/rules/*.md"]
 # match_clients = ["myagent"]
 
+[memory]
+# session_memory tool: each connection keeps short notes about its own past
+# sessions (title, summary, open items, file paths, files changed, commands
+# run). Never file contents or command arguments; secret-looking strings are
+# redacted. Stored in data_dir/memory/ (0600). See `workbench-mcp memory list`.
+enabled = true
+scope = "client"     # "client": one book per connector (safest); "agent": shared by every app of the same agent profile
+max_sessions = 50    # oldest dropped beyond this, per book
+max_age_days = 90    # 0 = keep until pruned by max_sessions
+recall_chars = 1800  # size of the default recall list
+
 # ---- Command allowlist -------------------------------------------------
 # No shell is ever used. The child gets a clean environment (PATH, HOME, LANG
 # plus what you list), stdin closed, its own process group, a timeout, and

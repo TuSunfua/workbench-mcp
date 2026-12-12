@@ -9,6 +9,7 @@ compile_error!(
 pub mod audit;
 pub mod config;
 pub mod mcp;
+pub mod memory;
 pub mod oauth;
 pub mod policy;
 pub mod ratelimit;

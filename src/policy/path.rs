@@ -305,6 +305,7 @@ mod tests {
             commands: vec![],
             oauth: OAuthConfig::default(),
             context: Default::default(),
+            memory: Default::default(),
         };
         PathGuard::new(&cfg, None).unwrap()
     }

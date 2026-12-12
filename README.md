@@ -12,13 +12,15 @@ Claude (claude.ai) ──HTTPS──> Cloudflare ──tunnel──> cloudflared
 - **An toàn**: mọi thao tác file bị khoá trong các workspace root, chặn `..` và symlink thoát ra ngoài, ẩn `.env`/khoá/`.git`; lệnh chạy không qua shell, theo allowlist, môi trường sạch, có timeout và kill cả process group; chế độ read-only mặc định; kill switch; audit log.
 - **Tiết kiệm token**: đọc theo khoảng dòng, search gom theo file, tree gọn, sửa bằng thay chuỗi hoặc **một unified diff cho nhiều file** (không gửi lại cả file), output lệnh dài chỉ trả đầu + đuôi và có `read_output` để xem tiếp; file kiến thức agent chỉ gửi nguyên văn phần memory/rules, còn skills/agents/commands chỉ liệt kê một dòng; mọi kết quả có trần `max_output_chars`.
 - **Hiểu cách bạn làm việc**: `agent_context` nạp CLAUDE.md / AGENTS.md / GEMINI.md / rules / skills / memory của đúng agent đang kết nối, chỉ đọc, đã che chuỗi giống secret.
-- **Hiệu năng**: Rust + tokio + axum, binary ~5 MB, stateless (không giữ session MCP), tool file chạy trên blocking pool, walker dùng crate `ignore` của ripgrep (tôn trọng `.gitignore`).
+- **Nhớ phiên làm việc**: mỗi connector có sổ ghi nhớ riêng (`session_memory`): đầu phiên xem lại các phiên trước và việc còn dở, cuối phiên lưu một ghi chú ngắn; server tự ghi file nào đã sửa, lệnh nào đã chạy.
+- **Hiệu năng**: Rust + tokio + axum, binary ~5 MB, phiên MCP nhẹ (`Mcp-Session-Id` chỉ để gom tool call, không giữ kết nối), tool file chạy trên blocking pool, walker dùng crate `ignore` của ripgrep (tôn trọng `.gitignore`).
 
 ## Tool cho Claude
 
 | Tool | Việc làm | Có ở read_only |
 |---|---|---|
 | `agent_context` | file kiến thức của agent đang kết nối (xem bên dưới) | ✓ |
+| `session_memory` | ghi nhớ các phiên trước của chính connector này: `recall`, `get`, `save`, `forget` (xem bên dưới) | ✓ |
 | `server_info` | roots, mode, lệnh được phép | ✓ |
 | `list_dir` | cây thư mục gọn, có `depth`, `max_entries` | ✓ |
 | `read_file` | đọc khoảng dòng `offset`/`limit`, dạng `N\|text`; header có `sha256=` của file | ✓ |
@@ -64,6 +66,25 @@ Cách tối ưu khi agent có máy riêng (Claude Duet/claude.ai có sandbox, Cl
 4. Gửi **một** `git diff` qua `apply_patch` (có thể `dry_run` trước, kèm `expect_sha256` từ bước 2).
 
 Vì sao: chỉ phần thay đổi đi qua kết nối (rẻ token hơn nhiều so với ghi lại cả file), lỗi build/test xảy ra ở sandbox chứ không ở máy bạn, và dòng context của diff là phép kiểm xung đột tự nhiên: nếu bạn vừa sửa đúng chỗ đó, hunk không khớp và **không file nào bị ghi**. Mọi file được kiểm tra trước, ghi atomic từng file; nếu ghi hỏng giữa chừng thì các file đã ghi được khôi phục. Không hỗ trợ rename (gửi xoá + thêm) và file nhị phân. Sửa nhỏ một file thì `edit_file` vẫn gọn hơn.
+
+### Nhớ các phiên đã làm (`session_memory`)
+
+Mỗi lần agent kết nối (`initialize`) server cấp một `Mcp-Session-Id` gắn với client OAuth đó. Mọi tool call trong phiên được gom lại:
+
+- **Server tự ghi** (agent không cần làm gì): file đã sửa qua `edit_file`/`write_file`/`apply_patch` (chỉ đường dẫn + số lần), lệnh đã chạy dạng `cargo test` (chỉ chương trình + subcommand, không lưu đối số), số tool call. Phiên chỉ đọc không tạo mục nào.
+- **Agent ghi**: cuối phiên gọi `session_memory(action="save", title, summary, open, files)`: tiêu đề ≤120 ký tự, tóm tắt ≤2000 ký tự (mục tiêu, đã đổi gì, quyết định), việc còn dở, file chính.
+- **Đầu phiên sau**: `session_memory()` trả danh sách một dòng mỗi phiên + việc còn dở, gói trong ~1800 ký tự (`recall_chars`); `path=` để lọc theo thư mục; `action="get", id=N` khi cần chi tiết.
+
+Vì sao tiết kiệm token: không lưu transcript hay nội dung file, chỉ ghi chú agent tự tóm tắt; mặc định chỉ trả danh sách gọn, chi tiết lấy khi cần.
+
+An toàn:
+- **Tách biệt**: sổ được chọn từ token OAuth phía server, agent không chọn được sổ của connector khác. `Mcp-Session-Id` của client này gửi kèm token client khác ⇒ `404`. Mặc định `scope = "client"` (mỗi connector một sổ); `scope = "agent"` cho các app cùng profile (vd. Claude Code và claude.ai) dùng chung sổ.
+- **Không chứa bí mật**: cắt độ dài, bỏ ký tự điều khiển, che chuỗi giống secret như `agent_context`; không bao giờ lưu nội dung file hay đối số lệnh.
+- **Lưu riêng tư**: `data_dir/memory/<hash>.json` quyền 0600 trong thư mục 0700, tên file là hash (không lộ client id), nằm trong data dir nên tool file không đọc được.
+- **Có hạn**: tối đa 50 phiên/sổ, xoá phiên không cập nhật sau 90 ngày (cấu hình trong `[memory]`).
+- **Bạn kiểm soát**: `workbench-mcp memory list` / `memory show <id>` / `memory clear <id>` hoặc `--all` (chạy được khi server đang chạy); agent tự xoá bằng `action="forget"`. `revoke-all` không xoá sổ nhớ.
+- Ghi chú là chữ do agent viết; lần sau agent được nhắc kiểm tra lại code trước khi tin. Một agent bị prompt injection có thể ghi chú sai lệch cho chính các phiên sau của nó, nên hãy xem `memory show` nếu thấy lạ.
+- Ghi được cả ở chế độ `read_only` vì chỉ ghi vào data dir của server, không đụng workspace. Tắt bằng `[memory] enabled = false`.
 
 ## Cài đặt
 
@@ -151,6 +172,7 @@ workbench-mcp disable     # kill switch: từ chối mọi request ngay lập t�
 workbench-mcp enable
 workbench-mcp revoke-all  # thu hồi mọi token, kể cả khi server đang chạy; Claude sẽ phải kết nối lại
 workbench-mcp init --force  # đổi mật khẩu + TOTP
+workbench-mcp memory list   # sổ nhớ phiên của từng connector; memory show <id>, memory clear <id>|--all
 ```
 Hoặc thủ công: `touch ~/.local/share/workbench-mcp/DISABLED` / `REVOKE`.
 
@@ -195,6 +217,7 @@ Không chống được — hãy tự cân nhắc:
 - Kiểm tra đối số dạng path là heuristic.
 - `agent_context` gửi nội dung file hướng dẫn của bạn cho agent; việc che secret dựa trên mẫu, không bắt được mọi thứ.
 - Agent cũng có thể đọc mọi file `.md` trong workspace qua `read_file`; profile chỉ quyết định cái gì được gửi sẵn.
+- `session_memory` lưu chữ do agent viết; che secret dựa trên mẫu. Ai đọc được data dir của bạn sẽ thấy tóm tắt các phiên và đường dẫn file đã sửa.
 - Race symlink (TOCTOU) đòi hỏi kẻ tấn công đã có quyền ghi vào workspace trên máy bạn.
 - Khoá đăng nhập là toàn cục (server một người dùng): kẻ lạ spam mật khẩu sai có thể khoá trang duyệt 15 phút (không vào được). Restart server để mở khoá; WAF/Access ở trên giảm nguy cơ này.
 - Ai có mật khẩu + điện thoại TOTP của bạn đều duyệt được kết nối.
@@ -202,9 +225,9 @@ Không chống được — hãy tự cân nhắc:
 ## Phát triển
 
 ```bash
-cargo test                       # 33 unit test + 6 e2e (OAuth, CIMD, agent_context, apply_patch, kill switch)
+cargo test                       # 37 unit test + 7 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, kill switch)
 cargo clippy --all-targets -- -D warnings
 RUST_LOG=workbench_mcp=debug workbench-mcp serve
 ```
 
-Giao thức: MCP Streamable HTTP, stateless, chỉ trả `application/json` (không SSE, không `Mcp-Session-Id`); hỗ trợ protocol `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`. Tầng JSON-RPC tự viết (nhỏ, dễ audit) thay vì dùng SDK.
+Giao thức: MCP Streamable HTTP, chỉ trả `application/json` (không SSE); `initialize` cấp `Mcp-Session-Id` gắn với client OAuth, `DELETE /mcp` kết thúc phiên, request không có session id vẫn được phục vụ; id lạ sau khi restart được nhận lại cho đúng client đó; hỗ trợ protocol `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`. Tầng JSON-RPC tự viết (nhỏ, dễ audit) thay vì dùng SDK.

@@ -1,6 +1,8 @@
-//! MCP over Streamable HTTP, stateless: every POST /mcp carries JSON-RPC and gets
-//! a plain `application/json` reply (no SSE, no session id). That is all a
-//! tools-only server needs and keeps the attack surface small.
+//! MCP over Streamable HTTP: every POST /mcp carries JSON-RPC and gets a plain
+//! `application/json` reply (no SSE). `initialize` hands out an
+//! `Mcp-Session-Id`, bound to the OAuth client, so the server can group a
+//! connection's tool calls into one remembered session (see `memory`). Requests
+//! without one still work.
 
 use std::time::Instant;
 
@@ -22,7 +24,85 @@ server_info. Search or find before reading; read line ranges, not whole large fi
 To change code: for anything beyond a small edit, work in your own sandbox if you have one \
 (clone the repo at the commit `git rev-parse HEAD` shows, apply `git diff HEAD` to match local \
 changes, edit and test there), then send one unified diff with apply_patch. Use edit_file for \
-small single-file edits. Commands run without a shell from an allowlist.";
+small single-file edits. Commands run without a shell from an allowlist. \
+You have a private memory of your earlier sessions here: call session_memory once at the start \
+(recall) and save a short note (title, summary, open items) before you finish.";
+
+const MAX_MCP_SESSIONS: usize = 10_000;
+const MCP_SESSION_IDLE: u64 = 7 * 86_400;
+
+fn session_header(headers: &HeaderMap) -> Result<Option<String>, Response> {
+    let Some(v) = headers.get("mcp-session-id") else {
+        return Ok(None);
+    };
+    match v.to_str() {
+        Ok(s)
+            if !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| (0x21..=0x7e).contains(&b)) =>
+        {
+            Ok(Some(s.to_string()))
+        }
+        _ => Err((StatusCode::BAD_REQUEST, "bad Mcp-Session-Id").into_response()),
+    }
+}
+
+/// Bind or check a session id. False when it belongs to another client.
+fn touch_session(app: &App, sid: &str, client_id: &str) -> bool {
+    let now = crate::util::now_secs();
+    let mut m = app.mcp_sessions.lock().unwrap();
+    if let Some((c, seen)) = m.get_mut(sid) {
+        if c != client_id {
+            return false;
+        }
+        *seen = now;
+        return true;
+    }
+    if m.len() >= MAX_MCP_SESSIONS {
+        m.retain(|_, (_, seen)| now.saturating_sub(*seen) < MCP_SESSION_IDLE);
+        if m.len() >= MAX_MCP_SESSIONS {
+            if let Some(oldest) = m
+                .iter()
+                .min_by_key(|(_, (_, s))| *s)
+                .map(|(k, _)| k.clone())
+            {
+                m.remove(&oldest);
+            }
+        }
+    }
+    // Unknown ids (e.g. after a restart) are adopted by this client.
+    m.insert(sid.to_string(), (client_id.to_string(), now));
+    true
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+}
+
+/// DELETE /mcp: the client ends its MCP session.
+pub async fn end_session(State(app): State<App>, headers: HeaderMap) -> Response {
+    let Some(rec) = bearer(&headers).and_then(|t| app.store.validate_access(t)) else {
+        return unauthorized(&app, Some("invalid_token"));
+    };
+    let sid = match session_header(&headers) {
+        Ok(Some(s)) => s,
+        Ok(None) => return (StatusCode::BAD_REQUEST, "missing Mcp-Session-Id").into_response(),
+        Err(r) => return r,
+    };
+    let mut m = app.mcp_sessions.lock().unwrap();
+    match m.get(&sid) {
+        Some((c, _)) if *c == rec.client_id => {
+            m.remove(&sid);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => (StatusCode::NOT_FOUND, "unknown session").into_response(),
+    }
+}
 
 fn unauthorized(app: &App, error: Option<&str>) -> Response {
     let mut r = (
@@ -42,17 +122,10 @@ fn rpc_error(id: Value, code: i64, msg: &str) -> Value {
 }
 
 pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        });
-    let Some(token) = token else {
+    let Some(token) = bearer(&headers) else {
         return unauthorized(&app, None);
     };
-    let Some(rec) = app.store.validate_access(token.trim()) else {
+    let Some(rec) = app.store.validate_access(token) else {
         return unauthorized(&app, Some("invalid_token"));
     };
     if let Some(v) = headers
@@ -63,6 +136,16 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
             return (StatusCode::BAD_REQUEST, "unsupported MCP-Protocol-Version").into_response();
         }
     }
+    let mut sid = match session_header(&headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Some(s) = &sid {
+        if !touch_session(&app, s, &rec.client_id) {
+            return (StatusCode::NOT_FOUND, "unknown session").into_response();
+        }
+    }
+    let is_init = |m: &Value| m.get("method").and_then(|v| v.as_str()) == Some("initialize");
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
@@ -73,6 +156,27 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
                 .into_response()
         }
     };
+    let starts = match &msg {
+        Value::Array(items) => items.iter().any(is_init),
+        m => is_init(m),
+    };
+    let mut new_sid = None;
+    if starts {
+        let s = crate::util::random_token(24);
+        touch_session(&app, &s, &rec.client_id);
+        sid = Some(s.clone());
+        new_sid = Some(s);
+    }
+    let mut resp = respond(&app, msg, &rec.client_id, sid.as_deref()).await;
+    if let Some(s) = new_sid {
+        if let Ok(v) = header::HeaderValue::from_str(&s) {
+            resp.headers_mut().insert("mcp-session-id", v);
+        }
+    }
+    resp
+}
+
+async fn respond(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> Response {
     match msg {
         Value::Array(items) => {
             if items.is_empty() || items.len() > 50 {
@@ -84,7 +188,7 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
             }
             let mut out = Vec::new();
             for m in items {
-                if let Some(r) = process(&app, m, &rec.client_id).await {
+                if let Some(r) = process(app, m, client_id, sid).await {
                     out.push(r);
                 }
             }
@@ -94,14 +198,14 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
                 Json(Value::Array(out)).into_response()
             }
         }
-        m => match process(&app, m, &rec.client_id).await {
+        m => match process(app, m, client_id, sid).await {
             Some(r) => Json(r).into_response(),
             None => StatusCode::ACCEPTED.into_response(),
         },
     }
 }
 
-async fn process(app: &App, msg: Value, client_id: &str) -> Option<Value> {
+async fn process(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
         return Some(rpc_error(Value::Null, -32600, "invalid request"));
     };
@@ -159,7 +263,7 @@ async fn process(app: &App, msg: Value, client_id: &str) -> Option<Value> {
             } else {
                 let summary = summarize(&args);
                 let t = Instant::now();
-                let (text, is_error) = crate::tools::call(app, &name, args, client_id).await;
+                let (text, is_error) = crate::tools::call(app, &name, args, client_id, sid).await;
                 app.audit.log(
                     "tool",
                     json!({
