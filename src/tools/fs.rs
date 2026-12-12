@@ -6,7 +6,6 @@ use std::io::{BufRead, BufReader, Read, Seek};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use globset::GlobBuilder;
 use ignore::WalkBuilder;
 use serde::Deserialize;
 
@@ -239,11 +238,7 @@ pub struct FindArgs {
 
 pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
     let r = app.guard.resolve(&a.path, Intent::Existing)?;
-    let glob = GlobBuilder::new(&a.glob)
-        .literal_separator(false)
-        .build()
-        .map_err(|e| ToolError::msg(format!("bad glob: {e}")))?
-        .compile_matcher();
+    let glob = super::glob_matcher(&a.glob)?;
     let max = a.max_results.unwrap_or(200).clamp(1, 5000);
     let mut out = String::new();
     let mut n = 0usize;
@@ -346,7 +341,8 @@ pub fn edit_file(app: &AppState, mut a: EditArgs) -> ToolResult {
     let original =
         String::from_utf8(data).map_err(|_| ToolError::msg("file is not valid UTF-8"))?;
     let crlf = original.contains("\r\n");
-    let mut text = original.clone();
+    let before = original.lines().count();
+    let mut text = original;
     let mut replaced = 0usize;
     for (i, e) in a.edits.iter().enumerate() {
         if e.old_string.is_empty() {
@@ -359,7 +355,7 @@ pub fn edit_file(app: &AppState, mut a: EditArgs) -> ToolResult {
         let mut count = text.matches(&old).count();
         if count == 0 && crlf && !old.contains("\r\n") {
             old = old.replace('\n', "\r\n");
-            new = new.replace('\n', "\r\n");
+            new = new.replace("\r\n", "\n").replace('\n', "\r\n");
             count = text.matches(&old).count();
         }
         match count {
@@ -389,7 +385,7 @@ pub fn edit_file(app: &AppState, mut a: EditArgs) -> ToolResult {
         return Err(ToolError::msg("result exceeds max_write_bytes"));
     }
     write_atomic(&r.abs, text.as_bytes(), Some(&meta))?;
-    let (before, after) = (original.lines().count(), text.lines().count());
+    let after = text.lines().count();
     Ok(format!(
         "edited {}: {} replacement(s), lines {} -> {} sha256={}",
         r.display(&app.guard),

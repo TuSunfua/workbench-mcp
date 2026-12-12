@@ -7,7 +7,6 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use globset::GlobBuilder;
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::Deserialize;
@@ -149,11 +148,14 @@ fn lang_for(p: &Path) -> Option<(&'static Regex, bool)> {
         .map(|(_, re, code)| (re, *code))
 }
 
-/// Append `N sig` lines for every symbol in `text`; returns the count.
-fn outline_text(re: &Regex, code: bool, text: &str, out: &mut String) -> usize {
+/// Append `N sig` lines for every symbol in `text`; returns
+/// (symbols, lines in the file).
+fn outline_text(re: &Regex, code: bool, text: &str, out: &mut String) -> (usize, usize) {
     let mut found: Vec<(usize, usize, &str)> = Vec::new();
     let mut in_fence = false;
+    let mut lines = 0;
     for (i, line) in text.lines().enumerate() {
+        lines = i + 1;
         // Markdown code fences: `# comment` inside one is not a heading.
         if !code && (line.starts_with("```") || line.starts_with("~~~")) {
             in_fence = !in_fence;
@@ -186,7 +188,18 @@ fn outline_text(re: &Regex, code: bool, text: &str, out: &mut String) -> usize {
         let sig = sig.trim_end_matches('{').trim_end();
         let _ = writeln!(out, "{n} {}{}", "  ".repeat(depth), clip_line(sig, MAX_SIG));
     }
-    found.len()
+    (found.len(), lines)
+}
+
+/// Cut `s` to at most `max` bytes at a line end. Returns whether it cut.
+fn cut_at_line(s: &mut String, max: usize) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    let cut = crate::util::floor_boundary(s, max);
+    let cut = s[..cut].rfind('\n').map_or(cut, |i| i + 1);
+    s.truncate(cut);
+    true
 }
 
 fn d_dot() -> String {
@@ -212,32 +225,16 @@ pub fn outline(app: &AppState, a: OutlineArgs) -> ToolResult {
         let text = super::fs::read_text_for_search(&app.guard, &r.abs, lim.max_file_bytes)
             .ok_or_else(|| ToolError::msg("not readable here (binary, too large or hidden)"))?;
         let mut body = String::new();
-        let n = outline_text(re, code, &text, &mut body);
-        let mut out = format!(
-            "{} ({} lines, {n} symbols)\n",
-            r.display(&app.guard),
-            text.lines().count()
-        );
-        if body.len() > budget {
-            let cut = crate::util::floor_boundary(&body, budget);
-            let cut = body[..cut].rfind('\n').map_or(cut, |i| i + 1);
-            body.truncate(cut);
+        let (n, lines) = outline_text(re, code, &text, &mut body);
+        let mut out = format!("{} ({lines} lines, {n} symbols)\n", r.display(&app.guard));
+        if cut_at_line(&mut body, budget) {
             body.push_str("[truncated; read_file the rest]\n");
         }
         out.push_str(&body);
         return Ok(out);
     }
 
-    let glob = match &a.glob {
-        Some(g) => Some(
-            GlobBuilder::new(g)
-                .literal_separator(false)
-                .build()
-                .map_err(|e| ToolError::msg(format!("bad glob: {e}")))?
-                .compile_matcher(),
-        ),
-        None => None,
-    };
+    let wanted = super::glob_filter(a.glob.as_deref())?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(lim.walk_budget_secs);
     let mut out = String::new();
     let (mut files, mut symbols) = (0usize, 0usize);
@@ -251,11 +248,8 @@ pub fn outline(app: &AppState, a: OutlineArgs) -> ToolResult {
             continue;
         }
         let p = entry.path();
-        if let Some(g) = &glob {
-            let rel = p.strip_prefix(&r.abs).unwrap_or(p);
-            if !g.is_match(rel) && !p.file_name().is_some_and(|n| g.is_match(n)) {
-                continue;
-            }
+        if !wanted(&r.abs, p) {
+            continue;
         }
         let Some((re, code)) = lang_for(p) else {
             continue;
@@ -268,28 +262,18 @@ pub fn outline(app: &AppState, a: OutlineArgs) -> ToolResult {
             continue;
         };
         let mut body = String::new();
-        let n = outline_text(re, code, &text, &mut body);
+        let (n, lines) = outline_text(re, code, &text, &mut body);
         if n == 0 {
             continue;
         }
-        let _ = writeln!(
-            out,
-            "{} ({} lines)",
-            app.guard.display_abs(p),
-            text.lines().count()
-        );
+        let _ = writeln!(out, "{} ({lines} lines)", app.guard.display_abs(p));
         for line in body.lines() {
             let _ = writeln!(out, "  {line}");
         }
         files += 1;
         symbols += n;
     }
-    if out.len() > budget {
-        let cut = crate::util::floor_boundary(&out, budget);
-        let cut = out[..cut].rfind('\n').map_or(cut, |i| i + 1);
-        out.truncate(cut);
-        cut_short = true;
-    }
+    cut_short |= cut_at_line(&mut out, budget);
     if files == 0 {
         return Ok("no symbols found (no supported source files here)".into());
     }

@@ -411,6 +411,22 @@ async fn full_flow() {
     .await;
     assert!(err && txt.contains("both"), "{txt}");
 
+    // CRLF file: an LF old_string still matches, and line endings stay CRLF
+    // whether new_string uses LF or CRLF.
+    std::fs::write(e.ws.join("crlf.txt"), "a\r\nb\r\nc\r\n").unwrap();
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "edit_file",
+        json!({"path":"crlf.txt","old_string":"a\nb","new_string":"A\r\nB"}),
+    )
+    .await;
+    assert!(!err, "{txt}");
+    assert_eq!(
+        std::fs::read_to_string(e.ws.join("crlf.txt")).unwrap(),
+        "A\r\nB\r\nc\r\n"
+    );
+
     // Outline: a file, a dir, and secrets stay hidden.
     let (txt, err) = tool(&e.app, &access, "outline", json!({"path":"src/lib.rs"})).await;
     assert!(!err && txt.contains("1 pub fn hello()"), "{txt}");

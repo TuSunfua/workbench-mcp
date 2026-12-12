@@ -227,8 +227,10 @@ pub fn list(app: &AppState) -> Value {
         .map(|d| {
             // Only hints that differ from the MCP defaults (readOnly=false,
             // destructive=true, openWorld=true), to keep tools/list small.
+            // run_command and session_memory change state without being
+            // workspace writes, so they are not read-only.
             let mut ann = json!({"openWorldHint": false});
-            if !d.write && d.name != "run_command" {
+            if !d.write && !matches!(d.name, "run_command" | "session_memory") {
                 ann["readOnlyHint"] = json!(true);
             } else if !d.destructive {
                 ann["destructiveHint"] = json!(false);
@@ -242,6 +244,29 @@ pub fn list(app: &AppState) -> Value {
         })
         .collect();
     json!({ "tools": tools })
+}
+
+/// Compile a glob; `*` also crosses `/`, so '*.rs' matches at any depth.
+fn glob_matcher(g: &str) -> Result<globset::GlobMatcher, ToolError> {
+    globset::GlobBuilder::new(g)
+        .literal_separator(false)
+        .build()
+        .map(|g| g.compile_matcher())
+        .map_err(|e| ToolError::msg(format!("bad glob: {e}")))
+}
+
+/// Optional file filter for search and outline: matches the path under
+/// `root` or the bare file name.
+fn glob_filter(
+    g: Option<&str>,
+) -> Result<impl Fn(&std::path::Path, &std::path::Path) -> bool, ToolError> {
+    let m = g.map(glob_matcher).transpose()?;
+    Ok(move |root: &std::path::Path, p: &std::path::Path| {
+        m.as_ref().is_none_or(|m| {
+            m.is_match(p.strip_prefix(root).unwrap_or(p))
+                || p.file_name().is_some_and(|n| m.is_match(n))
+        })
+    })
 }
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {

@@ -93,7 +93,7 @@ An toàn:
 
 ## Cài đặt
 
-Cần Rust ≥ 1.80 và `cloudflared`.
+Cần Rust ≥ 1.88 và `cloudflared`.
 
 ```bash
 git clone git@github.com:TuSunfua/workbench-mcp.git && cd workbench-mcp
@@ -256,7 +256,7 @@ Không chống được — hãy tự cân nhắc:
 ## Phát triển
 
 ```bash
-cargo test                       # 47 unit test + 9 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, dọn tiến trình, kill switch)
+cargo test                       # 48 unit test + 9 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, dọn tiến trình, kill switch)
 cargo clippy --all-targets -- -D warnings
 RUST_LOG=workbench_mcp=debug workbench-mcp serve
 ```

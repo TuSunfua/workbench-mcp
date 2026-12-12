@@ -11,7 +11,6 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use super::fs::write_atomic;
 use super::{ToolError, ToolResult};
@@ -19,22 +18,15 @@ use crate::policy::path::Intent;
 use crate::server::AppState;
 use crate::util::human_size;
 
+/// 12 hex digits of SHA-256: enough to spot a changed file.
 pub fn sha12(data: &[u8]) -> String {
-    let d = Sha256::digest(data);
-    d.iter().take(6).map(|b| format!("{b:02x}")).collect()
+    crate::util::sha256_hex(data, 6)
 }
 
 /// Does `data` match an `expect_sha256` prefix (at least 8 hex digits)?
 pub fn sha_matches(data: &[u8], expect: &str) -> bool {
     let e = expect.trim().to_lowercase();
-    e.len() >= 8 && sha_hex(data).starts_with(&e)
-}
-
-fn sha_hex(data: &[u8]) -> String {
-    Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    e.len() >= 8 && crate::util::sha256_hex(data, 32).starts_with(&e)
 }
 
 // ---------------------------------------------------------------- parsing
@@ -388,7 +380,7 @@ struct Planned {
 
 fn strip_ab(p: &str, other: Option<&str>) -> String {
     let ab = |s: &str| s.starts_with("a/") || s.starts_with("b/");
-    if ab(p) && other.map_or(true, ab) {
+    if ab(p) && other.is_none_or(ab) {
         p[2..].to_string()
     } else {
         p.to_string()
@@ -473,14 +465,14 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
                         )));
                     }
                 }
-                let text = String::from_utf8(data.clone())
+                let text = std::str::from_utf8(&data)
                     .map_err(|_| ToolError::msg(format!("{rel}: not valid UTF-8")))?;
                 let (new, added, removed) = if matches!(op, Op::Delete) {
                     if f.hunks.is_empty() {
                         (vec![], 0, text.lines().count())
                     } else {
                         let (left, _, removed) =
-                            apply_hunks(&text, &f.hunks, &rel).map_err(ToolError::msg)?;
+                            apply_hunks(text, &f.hunks, &rel).map_err(ToolError::msg)?;
                         if !left.is_empty() {
                             return Err(ToolError::msg(format!(
                                 "{rel}: delete patch does not cover the whole current file"
@@ -489,7 +481,7 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
                         (vec![], 0, removed)
                     }
                 } else {
-                    let (t, ad, rm) = apply_hunks(&text, &f.hunks, &rel).map_err(ToolError::msg)?;
+                    let (t, ad, rm) = apply_hunks(text, &f.hunks, &rel).map_err(ToolError::msg)?;
                     if t.len() > max {
                         return Err(ToolError::msg(format!(
                             "{rel}: result exceeds max_write_bytes"

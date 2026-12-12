@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::config::MemoryConfig;
 use crate::util::now_secs;
@@ -95,8 +94,7 @@ pub struct MemoryStore {
 
 /// File stem for a book key: not reversible to a client id, stable.
 pub fn book_id(key: &str) -> String {
-    let h = Sha256::digest(key.as_bytes());
-    h.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    crate::util::sha256_hex(key.as_bytes(), 8)
 }
 
 pub fn hash_sid(sid: &str) -> String {

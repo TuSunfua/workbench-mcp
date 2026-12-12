@@ -34,6 +34,18 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
     buf
 }
 
+/// Lowercase hex of the first `n` bytes of SHA-256(data).
+pub fn sha256_hex(data: &[u8], n: usize) -> String {
+    use std::fmt::Write as _;
+    Sha256::digest(data)
+        .iter()
+        .take(n)
+        .fold(String::with_capacity(n * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
 /// base64url(SHA-256(input)) – used for PKCE and for storing token hashes.
 pub fn sha256_b64(input: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(input.as_bytes()))

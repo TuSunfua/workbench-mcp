@@ -17,10 +17,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use super::{ToolError, ToolResult};
 use crate::policy::path::Intent;
 use crate::server::AppState;
+use crate::util::{ceil_boundary, floor_boundary};
 
 /// How long a command waits for a free slot before it is refused.
 const COMMAND_QUEUE_WAIT: Duration = Duration::from_secs(60);
-use crate::util::{ceil_boundary, floor_boundary};
 
 pub struct Captured {
     pub id: u64,
@@ -341,14 +341,7 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
     // Reserve an id now; the full text is moved into the store once the
     // views are built, instead of being copied.
     let id = need_store.then(|| app.outputs.reserve());
-    let (out_budget, err_budget) = if stderr.is_empty() {
-        (budget, 0)
-    } else if stdout.is_empty() {
-        (0, budget)
-    } else {
-        let e = (budget / 3).max(budget.saturating_sub(stdout.len()));
-        (budget - e.min(budget), e.min(budget))
-    };
+    let (out_budget, err_budget) = split_budget(budget, stdout.len(), stderr.len());
     let mut text = header;
     if !stdout.is_empty() {
         text.push_str(&view(&stdout, out_budget, id, "stdout"));
@@ -371,6 +364,23 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
     } else {
         Err(ToolError::Output(text))
     }
+}
+
+/// Output budget for (stdout, stderr). When both fit, nothing is cut (a cut
+/// view would point at an output that was never stored); otherwise stderr
+/// keeps at least a third, more if stdout does not need its share.
+fn split_budget(budget: usize, out: usize, err: usize) -> (usize, usize) {
+    if out + err <= budget {
+        return (out, err);
+    }
+    if err == 0 {
+        return (budget, 0);
+    }
+    if out == 0 {
+        return (0, budget);
+    }
+    let e = (budget / 3).max(budget.saturating_sub(out)).min(budget);
+    (budget - e, e)
 }
 
 /// Head (40%) + tail (60%) view with a paging hint.
@@ -466,6 +476,18 @@ mod tests {
         let v = view(&s, 1000, Some(7), "stdout");
         assert!(v.len() < 1200);
         assert!(v.contains("read_output id=7"));
+    }
+
+    #[test]
+    fn budget_split_never_cuts_output_that_fits() {
+        // Fits overall: shown whole, even though stdout is over 2/3.
+        assert_eq!(split_budget(100, 80, 10), (80, 10));
+        assert_eq!(split_budget(100, 0, 200), (0, 100));
+        assert_eq!(split_budget(100, 200, 0), (100, 0));
+        // Both large: stderr keeps a third.
+        assert_eq!(split_budget(99, 500, 500), (66, 33));
+        // Small stdout leaves the rest to stderr.
+        assert_eq!(split_budget(100, 10, 500), (10, 90));
     }
 
     #[test]

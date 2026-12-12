@@ -2,7 +2,6 @@
 
 use std::fmt::Write as _;
 
-use globset::GlobBuilder;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde::Deserialize;
@@ -53,16 +52,7 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
         .size_limit(10 * 1024 * 1024)
         .build()
         .map_err(|e| ToolError::msg(format!("bad regex: {e}")))?;
-    let glob = match &a.glob {
-        Some(g) => Some(
-            GlobBuilder::new(g)
-                .literal_separator(false)
-                .build()
-                .map_err(|e| ToolError::msg(format!("bad glob: {e}")))?
-                .compile_matcher(),
-        ),
-        None => None,
-    };
+    let wanted = super::glob_filter(a.glob.as_deref())?;
     let ctx = a.context.unwrap_or(0).min(10);
     let max = a.max_results.unwrap_or(100).clamp(1, 2000);
     let budget = app.cfg.limits.max_output_chars.saturating_sub(300);
@@ -89,12 +79,8 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
             continue;
         }
         let p = entry.path();
-        if let Some(g) = &glob {
-            let rel = p.strip_prefix(&r.abs).unwrap_or(p);
-            let name_match = p.file_name().is_some_and(|n| g.is_match(n));
-            if !g.is_match(rel) && !name_match {
-                continue;
-            }
+        if !wanted(&r.abs, p) {
+            continue;
         }
         if scanned > max_scan || std::time::Instant::now() > deadline {
             budget_hit = true;
@@ -146,7 +132,7 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
             }
             let from = last_printed.map_or(start, |lp| (lp + 1).max(start));
             for (i, line) in lines.iter().enumerate().take(end + 1).skip(from) {
-                let sep = if i == h || re.is_match(line) && hits.binary_search(&i).is_ok() {
+                let sep = if hits.binary_search(&i).is_ok() {
                     ':'
                 } else {
                     '-'

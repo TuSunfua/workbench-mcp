@@ -153,7 +153,7 @@ impl PathGuard {
         for (i, (_, r)) in self.roots.iter().enumerate() {
             if p.starts_with(r) {
                 let len = r.as_os_str().len();
-                if best.map_or(true, |(_, l)| len > l) {
+                if best.is_none_or(|(_, l)| len > l) {
                     best = Some((i, len));
                 }
             }

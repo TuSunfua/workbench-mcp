@@ -2,7 +2,7 @@
 name = "workbench-mcp"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.88"
 description = "Secure, token-efficient remote MCP server that lets Claude work on code on your own machine"
 publish = false
 
