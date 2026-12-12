@@ -1,6 +1,7 @@
 pub mod context;
 pub mod exec;
 pub mod fs;
+pub mod outline;
 pub mod patch;
 pub mod search;
 pub mod session;
@@ -55,68 +56,77 @@ const DEFS: &[Def] = &[
         name: "server_info",
         write: false,
         destructive: false,
-        desc: "Workspace roots, mode, path syntax and allowed commands. Call once first.",
+        desc: "Roots, mode, allowed commands and limits.",
         schema: || json!({"type":"object","properties":{}}),
     },
     Def {
         name: "agent_context",
         write: false,
         destructive: false,
-        desc: "The owner's instruction files for your agent (CLAUDE.md, AGENTS.md, GEMINI.md, rules, skills, memory). Call once at the start and follow them. Profile is auto-detected; pass agent to override, path to scope to a subdirectory, file to load a listed item.",
+        desc: "The owner's instruction files for your agent (CLAUDE.md, AGENTS.md, rules, skills, memory). Read once at the start and follow them.",
         schema: || json!({"type":"object","properties":{
-            "agent":{"type":"string","description":"claude, codex, gemini, cursor, copilot, windsurf, generic, or a configured profile"},
-            "path":{"type":"string","description":"workspace dir/file you will work in; default '.'"},
-            "file":{"type":"string","description":"load one file from the on-demand list"}}}),
+            "agent":{"type":"string","description":"profile (claude, codex, gemini…); auto-detected"},
+            "path":{"type":"string","description":"dir you work in"},
+            "file":{"type":"string","description":"load one listed file"}}}),
     },
     Def {
         name: "session_memory",
         write: false,
         destructive: false,
-        desc: "Your own notes about earlier sessions with this owner (private to your connection). action=recall (default) lists past sessions and open items; get id=N shows one; save stores a short note for this session (title, summary of goal/changes/decisions, open items, key files; no code or secrets); forget id=N or all=true. Recall at the start, save before you finish.",
+        desc: "Your private notes on past sessions here. recall (default) at the start; save before you finish (title, summary, open items, files; no code or secrets); get/forget by id.",
         schema: || json!({"type":"object","properties":{
             "action":{"type":"string","enum":["recall","get","save","forget"]},
-            "id":{"type":"integer","description":"session number; save without id updates this session"},
-            "path":{"type":"string","description":"recall: only sessions about this dir; save: the dir this session worked in"},
-            "title":{"type":"string","description":"<=120 chars"},
-            "summary":{"type":"string","description":"<=2000 chars"},
-            "open":{"type":"array","items":{"type":"string"},"description":"open items, replaces the list"},
-            "files":{"type":"array","items":{"type":"string"},"description":"key file paths"},
-            "all":{"type":"boolean","description":"forget every session"}}}),
+            "id":{"type":"integer"},
+            "path":{"type":"string","description":"dir this is about"},
+            "title":{"type":"string","maxLength":120},
+            "summary":{"type":"string","maxLength":2000},
+            "open":{"type":"array","items":{"type":"string"},"description":"open items (replaces)"},
+            "files":{"type":"array","items":{"type":"string"}},
+            "all":{"type":"boolean","description":"forget all"}}}),
     },
     Def {
         name: "list_dir",
         write: false,
         destructive: false,
-        desc: "Compact tree of a directory (gitignore-aware). Prefer small depth.",
+        desc: "Directory tree, gitignore-aware.",
         schema: || json!({"type":"object","properties":{
-            "path":{"type":"string","description":"default '.'"},
+            "path":{"type":"string"},
             "depth":{"type":"integer","description":"1-8, default 2"},
             "max_entries":{"type":"integer","description":"default 300"},
-            "hidden":{"type":"boolean","description":"include dotfiles"}}}),
+            "hidden":{"type":"boolean"}}}),
+    },
+    Def {
+        name: "outline",
+        write: false,
+        destructive: false,
+        desc: "Symbols (functions, types, classes, headings) with line numbers, for a file or every source file in a dir. Use it to read_file only the lines you need.",
+        schema: || json!({"type":"object","properties":{
+            "path":{"type":"string","description":"file or dir, default '.'"},
+            "glob":{"type":"string","description":"filter files in a dir, e.g. '*.rs'"}}}),
     },
     Def {
         name: "read_file",
         write: false,
         destructive: false,
-        desc: "Read a line range of a text file. Output lines are 'N|text'. Use offset/limit to page; read only what you need.",
+        desc: "Read lines as 'N|text'; the header has the file's sha256. Page with offset/limit.",
         schema: || json!({"type":"object","required":["path"],"properties":{
             "path":{"type":"string"},
-            "offset":{"type":"integer","description":"first line, 1-based, default 1"},
-            "limit":{"type":"integer","description":"lines; default and max are in server_info"},
+            "offset":{"type":"integer","description":"first line, 1-based"},
+            "limit":{"type":"integer"},
             "line_numbers":{"type":"boolean","description":"default true"}}}),
     },
     Def {
         name: "search",
         write: false,
         destructive: false,
-        desc: "Search file contents (Rust regex, or literal). Results grouped by file as 'N: line'. Use glob/path to narrow, files_only to just list files.",
+        desc: "Regex (or literal) search in file contents, gitignore-aware. Output: file, then 'N: line'.",
         schema: || json!({"type":"object","required":["pattern"],"properties":{
             "pattern":{"type":"string"},
-            "path":{"type":"string","description":"dir or file, default '.'"},
-            "glob":{"type":"string","description":"e.g. '*.rs' or 'src/**/*.ts'"},
+            "path":{"type":"string"},
+            "glob":{"type":"string","description":"e.g. '*.rs'"},
             "literal":{"type":"boolean"},
             "ignore_case":{"type":"boolean"},
-            "context":{"type":"integer","description":"lines around each match, max 10"},
+            "context":{"type":"integer","description":"lines around, max 10"},
             "max_results":{"type":"integer","description":"default 100"},
             "files_only":{"type":"boolean"},
             "hidden":{"type":"boolean"}}}),
@@ -125,10 +135,10 @@ const DEFS: &[Def] = &[
         name: "find_files",
         write: false,
         destructive: false,
-        desc: "Find paths by glob (gitignore-aware), e.g. '**/Cargo.toml'.",
+        desc: "Find paths by glob, e.g. '**/Cargo.toml'; gitignore-aware.",
         schema: || json!({"type":"object","required":["glob"],"properties":{
             "glob":{"type":"string"},
-            "path":{"type":"string","description":"default '.'"},
+            "path":{"type":"string"},
             "max_results":{"type":"integer","description":"default 200"},
             "hidden":{"type":"boolean"}}}),
     },
@@ -136,30 +146,34 @@ const DEFS: &[Def] = &[
         name: "edit_file",
         write: true,
         destructive: false,
-        desc: "Apply exact string replacements to a file, atomically. Each old_string must match exactly once unless replace_all. All-or-nothing.",
-        schema: || json!({"type":"object","required":["path","edits"],"properties":{
+        desc: "Replace exact text in a file, atomically. old_string must match once unless replace_all; edits[] for several. expect_sha256 refuses a file changed since you read it.",
+        schema: || json!({"type":"object","required":["path"],"properties":{
             "path":{"type":"string"},
-            "edits":{"type":"array","minItems":1,"items":{"type":"object","required":["old_string","new_string"],"properties":{
+            "old_string":{"type":"string"},
+            "new_string":{"type":"string"},
+            "replace_all":{"type":"boolean"},
+            "edits":{"type":"array","items":{"type":"object","required":["old_string","new_string"],"properties":{
                 "old_string":{"type":"string"},
                 "new_string":{"type":"string"},
-                "replace_all":{"type":"boolean"}}}}}}),
+                "replace_all":{"type":"boolean"}}}},
+            "expect_sha256":{"type":"string","description":"from read_file"}}}),
     },
     Def {
         name: "apply_patch",
         write: true,
         destructive: true,
-        desc: "Apply a unified diff (git diff format, many files) atomically: every hunk must match its context or nothing is written. Best for multi-file changes made and tested in your own sandbox. Optional expect_sha256 {path: sha256 prefix from read_file/hash_files} refuses files changed since you read them. Supports new and deleted files, not renames or binaries.",
+        desc: "Apply a unified diff (git diff, many files) atomically: every hunk must match or nothing is written. New and deleted files OK; no renames or binaries.",
         schema: || json!({"type":"object","required":["patch"],"properties":{
-            "patch":{"type":"string","description":"unified diff; paths relative to dir (a/ b/ prefixes are stripped)"},
-            "dir":{"type":"string","description":"base dir for patch paths, default '.' (first root) or '@name'"},
-            "expect_sha256":{"type":"object","additionalProperties":{"type":"string"}},
-            "dry_run":{"type":"boolean","description":"check only, write nothing"}}}),
+            "patch":{"type":"string"},
+            "dir":{"type":"string","description":"base dir, default first root or '@name'"},
+            "expect_sha256":{"type":"object","additionalProperties":{"type":"string"},"description":"path: sha256 prefix"},
+            "dry_run":{"type":"boolean"}}}),
     },
     Def {
         name: "hash_files",
         write: false,
         destructive: false,
-        desc: "sha256 (12 hex) and size of files, to check a copy you edit elsewhere matches the owner's before apply_patch.",
+        desc: "sha256 (12 hex) and size, to check a copy you edit elsewhere matches before apply_patch.",
         schema: || json!({"type":"object","required":["paths"],"properties":{
             "paths":{"type":"array","items":{"type":"string"},"maxItems":500}}}),
     },
@@ -167,7 +181,7 @@ const DEFS: &[Def] = &[
         name: "write_file",
         write: true,
         destructive: true,
-        desc: "Create a file (parents created). Refuses to replace an existing file unless overwrite=true; prefer edit_file for changes.",
+        desc: "Create a file (and parents). overwrite=true to replace; prefer edit_file for changes.",
         schema: || json!({"type":"object","required":["path","content"],"properties":{
             "path":{"type":"string"},
             "content":{"type":"string"},
@@ -177,22 +191,22 @@ const DEFS: &[Def] = &[
         name: "run_command",
         write: false,
         destructive: true,
-        desc: "Run an allowlisted program with args (no shell: no pipes, globs or redirects). Long output is head+tail; page the rest with read_output. Prefer terse flags (git status --short, git diff --stat).",
+        desc: "Run an allowlisted program, no shell (no pipes, globs, redirects). Long output shows head+tail; read_output pages the rest.",
         schema: || json!({"type":"object","required":["program"],"properties":{
-            "program":{"type":"string","description":"e.g. 'git'"},
+            "program":{"type":"string"},
             "args":{"type":"array","items":{"type":"string"}},
-            "cwd":{"type":"string","description":"default '.'"},
+            "cwd":{"type":"string"},
             "timeout_secs":{"type":"integer"}}}),
     },
     Def {
         name: "read_output",
         write: false,
         destructive: false,
-        desc: "Page through the full output of a recent run_command by id.",
+        desc: "Page the full output of a recent run_command.",
         schema: || json!({"type":"object","required":["id"],"properties":{
             "id":{"type":"integer"},
             "stream":{"type":"string","enum":["stdout","stderr"]},
-            "offset":{"type":"integer","description":"byte offset"},
+            "offset":{"type":"integer","description":"bytes"},
             "limit":{"type":"integer","description":"bytes"}}}),
     },
 ];
@@ -211,16 +225,19 @@ pub fn list(app: &AppState) -> Value {
         .iter()
         .filter(|d| available(d, app))
         .map(|d| {
-            let read_only = !d.write && !matches!(d.name, "run_command");
+            // Only hints that differ from the MCP defaults (readOnly=false,
+            // destructive=true, openWorld=true), to keep tools/list small.
+            let mut ann = json!({"openWorldHint": false});
+            if !d.write && d.name != "run_command" {
+                ann["readOnlyHint"] = json!(true);
+            } else if !d.destructive {
+                ann["destructiveHint"] = json!(false);
+            }
             json!({
                 "name": d.name,
                 "description": d.desc,
                 "inputSchema": (d.schema)(),
-                "annotations": {
-                    "readOnlyHint": read_only,
-                    "destructiveHint": d.destructive,
-                    "openWorldHint": false,
-                }
+                "annotations": ann,
             })
         })
         .collect();
@@ -406,6 +423,7 @@ fn sync_call(
         "list_dir" => parse(args).and_then(|a| fs::list_dir(app, a)),
         "read_file" => parse(args).and_then(|a| fs::read_file(app, a)),
         "search" => parse(args).and_then(|a| search::search(app, a)),
+        "outline" => parse(args).and_then(|a| outline::outline(app, a)),
         "find_files" => parse(args).and_then(|a| fs::find_files(app, a)),
         "edit_file" => parse(args).and_then(|a| fs::edit_file(app, a)),
         "write_file" => parse(args).and_then(|a| fs::write_file(app, a)),

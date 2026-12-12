@@ -17,16 +17,12 @@ use crate::server::App;
 
 pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str =
-    "Tools act on the owner's own Linux machine, confined to workspace roots. \
-Start with agent_context (the owner's CLAUDE.md/AGENTS.md/rules for your agent; follow them) and \
-server_info. Search or find before reading; read line ranges, not whole large files. \
-To change code: for anything beyond a small edit, work in your own sandbox if you have one \
-(clone the repo at the commit `git rev-parse HEAD` shows, apply `git diff HEAD` to match local \
-changes, edit and test there), then send one unified diff with apply_patch. Use edit_file for \
-small single-file edits. Commands run without a shell from an allowlist. \
-You have a private memory of your earlier sessions here: call session_memory once at the start \
-(recall) and save a short note (title, summary, open items) before you finish.";
+const INSTRUCTIONS: &str = "Tools act on the owner's Linux machine, inside workspace roots. \
+Start with agent_context (the owner's rules; follow them) and session_memory (recall). \
+Navigate with outline, search and find_files, then read_file only the lines you need. \
+Edit with edit_file. For bigger changes, if you have a sandbox, clone at `git rev-parse HEAD`, \
+apply `git diff HEAD`, work and test there, then send one apply_patch. \
+Before you finish, session_memory save (title, summary, open items).";
 
 const MAX_MCP_SESSIONS: usize = 10_000;
 const MCP_SESSION_IDLE: u64 = 7 * 86_400;

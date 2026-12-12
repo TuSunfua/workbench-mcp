@@ -24,6 +24,12 @@ pub fn sha12(data: &[u8]) -> String {
     d.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
+/// Does `data` match an `expect_sha256` prefix (at least 8 hex digits)?
+pub fn sha_matches(data: &[u8], expect: &str) -> bool {
+    let e = expect.trim().to_lowercase();
+    e.len() >= 8 && sha_hex(data).starts_with(&e)
+}
+
 fn sha_hex(data: &[u8]) -> String {
     Sha256::digest(data)
         .iter()
@@ -460,8 +466,7 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
                 }
                 let data = std::fs::read(&r.abs).map_err(ToolError::io)?;
                 if let Some(e) = expect {
-                    let e = e.trim().to_lowercase();
-                    if e.len() < 8 || !sha_hex(&data).starts_with(&e) {
+                    if !sha_matches(&data, e) {
                         return Err(ToolError::msg(format!(
                             "{rel}: changed since you read it (sha256 now {}); nothing written",
                             sha12(&data)

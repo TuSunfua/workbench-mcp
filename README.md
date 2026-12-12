@@ -21,19 +21,24 @@ Claude (claude.ai) ──HTTPS──> Cloudflare ──tunnel──> cloudflared
 |---|---|---|
 | `agent_context` | file kiến thức của agent đang kết nối (xem bên dưới) | ✓ |
 | `session_memory` | ghi nhớ các phiên trước của chính connector này: `recall`, `get`, `save`, `forget` (xem bên dưới) | ✓ |
-| `server_info` | roots, mode, lệnh được phép | ✓ |
+| `server_info` | roots, mode, lệnh được phép, giới hạn | ✓ |
 | `list_dir` | cây thư mục gọn, có `depth`, `max_entries` | ✓ |
+| `outline` | danh sách hàm, struct, class, impl, heading… kèm số dòng, cho một file hoặc cả thư mục (`glob` để lọc); agent đọc đúng đoạn cần thay vì cả file | ✓ |
 | `read_file` | đọc khoảng dòng `offset`/`limit`, dạng `N\|text`; header có `sha256=` của file | ✓ |
 | `hash_files` | sha256 (12 hex) + kích thước nhiều file, để so bản sao trên cloud | ✓ |
 | `search` | regex/literal, `glob`, `context`, `files_only` | ✓ |
 | `find_files` | tìm path theo glob | ✓ |
 | `run_command` | chạy chương trình trong allowlist (lệnh `read_only = true` ở chế độ read_only) | ✓ (giới hạn) |
 | `read_output` | xem tiếp output dài của lệnh trước | ✓ |
-| `edit_file` | nhiều thay thế chuỗi chính xác, atomic, all-or-nothing | ✗ |
+| `edit_file` | thay một đoạn chữ chính xác (`old_string`/`new_string`) hoặc nhiều đoạn (`edits`), atomic, all-or-nothing; `expect_sha256` từ chối nếu file đã đổi; trả về sha256 mới để sửa tiếp không cần đọc lại | ✗ |
 | `apply_patch` | áp unified diff nhiều file (tạo/sửa/xoá), all-or-nothing, `expect_sha256`, `dry_run` | ✗ |
 | `write_file` | tạo file; không ghi đè nếu không có `overwrite=true` | ✗ |
 
 Đường dẫn tương đối tính từ root đầu tiên; root khác dùng `@tên/đường/dẫn`.
+
+`outline` hỗ trợ Rust, Python, JS/TS, Go, Java/Kotlin/C#/Scala, C/C++, Swift, Ruby, PHP, shell, Lua, SQL, Markdown, TOML/INI, YAML, Protobuf (nhận diện theo dòng, không cần parser). Ví dụ `src/config.rs` 31 KB cho outline 1,8 KB.
+
+Mô tả tool và hướng dẫn gửi cho agent viết bằng tiếng Anh, ngắn nhất có thể vì agent nhận lại chúng mỗi lượt: `tools/list` khoảng 6,3 KB cho 14 tool (trước đây 7,5 KB cho 13 tool), hướng dẫn 0,5 KB (trước 0,8 KB). Test e2e giữ ngân sách này.
 
 ### File kiến thức của agent (`agent_context`)
 
@@ -251,7 +256,7 @@ Không chống được — hãy tự cân nhắc:
 ## Phát triển
 
 ```bash
-cargo test                       # 43 unit test + 9 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, dọn tiến trình, kill switch)
+cargo test                       # 47 unit test + 9 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, dọn tiến trình, kill switch)
 cargo clippy --all-targets -- -D warnings
 RUST_LOG=workbench_mcp=debug workbench-mcp serve
 ```

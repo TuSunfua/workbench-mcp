@@ -335,6 +335,14 @@ async fn full_flow() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"read_file") && names.contains(&"edit_file"));
+    // tools/list is sent with every agent turn, so it has a size budget.
+    let tools_bytes = list["result"]["tools"].to_string().len();
+    let instr_bytes = init["result"]["instructions"].as_str().unwrap_or("").len();
+    eprintln!(
+        "tools/list {tools_bytes} bytes, {} tools; instructions {instr_bytes} bytes",
+        names.len()
+    );
+    assert!(tools_bytes < 7000 && instr_bytes < 600, "tools/list grew");
 
     // Tools.
     let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
@@ -377,6 +385,42 @@ async fn full_flow() {
     )
     .await;
     assert!(err && txt.contains("not found"));
+
+    // Quick inline edit with a version check: the returned sha256 chains.
+    let (txt, _) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
+    let sha = txt.split("sha256=").nth(1).unwrap()[..12].to_string();
+    let (txt, err) = tool(&e.app, &access, "edit_file", json!({"path":"src/lib.rs","old_string":"xin chào","new_string":"chào","expect_sha256":sha})).await;
+    assert!(!err && txt.contains("1 replacement(s)"), "{txt}");
+    let new_sha = txt.split("sha256=").nth(1).unwrap().trim().to_string();
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "edit_file",
+        json!({"path":"src/lib.rs","old_string":"chào","new_string":"x","expect_sha256":sha}),
+    )
+    .await;
+    assert!(err && txt.contains("changed since you read it"), "{txt}");
+    let (txt, err) = tool(&e.app, &access, "edit_file", json!({"path":"src/lib.rs","old_string":"chào","new_string":"xin chào","expect_sha256":new_sha})).await;
+    assert!(!err, "{txt}");
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "edit_file",
+        json!({"path":"src/lib.rs","old_string":"x"}),
+    )
+    .await;
+    assert!(err && txt.contains("both"), "{txt}");
+
+    // Outline: a file, a dir, and secrets stay hidden.
+    let (txt, err) = tool(&e.app, &access, "outline", json!({"path":"src/lib.rs"})).await;
+    assert!(!err && txt.contains("1 pub fn hello()"), "{txt}");
+    let (txt, err) = tool(&e.app, &access, "outline", json!({})).await;
+    assert!(
+        !err && txt.contains("src/lib.rs") && txt.contains("1 file,"),
+        "{txt}"
+    );
+    let (txt, err) = tool(&e.app, &access, "outline", json!({"path":".env"})).await;
+    assert!(err, "{txt}");
 
     let (txt, err) = tool(
         &e.app,

@@ -293,15 +293,38 @@ pub struct Edit {
     replace_all: bool,
 }
 
+/// One replacement inline (`old_string`/`new_string`), or several in `edits`.
 #[derive(Deserialize)]
 pub struct EditArgs {
     path: String,
+    #[serde(default)]
+    old_string: Option<String>,
+    #[serde(default)]
+    new_string: Option<String>,
+    #[serde(default)]
+    replace_all: bool,
+    #[serde(default)]
     edits: Vec<Edit>,
+    /// sha256 prefix from read_file/hash_files: refuse if the file changed.
+    #[serde(default)]
+    expect_sha256: Option<String>,
 }
 
-pub fn edit_file(app: &AppState, a: EditArgs) -> ToolResult {
+pub fn edit_file(app: &AppState, mut a: EditArgs) -> ToolResult {
+    match (a.old_string.take(), a.new_string.take()) {
+        (Some(old_string), Some(new_string)) => a.edits.insert(
+            0,
+            Edit {
+                old_string,
+                new_string,
+                replace_all: a.replace_all,
+            },
+        ),
+        (None, None) => {}
+        _ => return Err(ToolError::msg("give both old_string and new_string")),
+    }
     if a.edits.is_empty() {
-        return Err(ToolError::msg("edits is empty"));
+        return Err(ToolError::msg("give old_string/new_string or edits"));
     }
     let r = app.guard.resolve(&a.path, Intent::Existing)?;
     let meta = std::fs::metadata(&r.abs).map_err(ToolError::io)?;
@@ -311,8 +334,17 @@ pub fn edit_file(app: &AppState, a: EditArgs) -> ToolResult {
     if meta.len() as usize > app.cfg.limits.max_write_bytes * 2 {
         return Err(ToolError::msg("file too large to edit"));
     }
+    let data = std::fs::read(&r.abs).map_err(ToolError::io)?;
+    if let Some(e) = &a.expect_sha256 {
+        if !super::patch::sha_matches(&data, e) {
+            return Err(ToolError::msg(format!(
+                "changed since you read it (sha256 now {}); nothing written",
+                super::patch::sha12(&data)
+            )));
+        }
+    }
     let original =
-        std::fs::read_to_string(&r.abs).map_err(|_| ToolError::msg("file is not valid UTF-8"))?;
+        String::from_utf8(data).map_err(|_| ToolError::msg("file is not valid UTF-8"))?;
     let crlf = original.contains("\r\n");
     let mut text = original.clone();
     let mut replaced = 0usize;
@@ -359,12 +391,12 @@ pub fn edit_file(app: &AppState, a: EditArgs) -> ToolResult {
     write_atomic(&r.abs, text.as_bytes(), Some(&meta))?;
     let (before, after) = (original.lines().count(), text.lines().count());
     Ok(format!(
-        "edited {}: {} edit(s), {} replacement(s), lines {} -> {}",
+        "edited {}: {} replacement(s), lines {} -> {} sha256={}",
         r.display(&app.guard),
-        a.edits.len(),
         replaced,
         before,
-        after
+        after,
+        super::patch::sha12(text.as_bytes())
     ))
 }
 
