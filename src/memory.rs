@@ -15,6 +15,7 @@
 //! works while the server runs.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -290,7 +291,7 @@ impl MemoryStore {
 
     /// Id of the session this connection is in, if it has one yet.
     pub fn current_id(&self, key: &str, sid: Option<&str>) -> Option<u64> {
-        let mem = self.mem.lock().unwrap();
+        let mem = crate::util::lock(&self.mem);
         let book = self.load(&mem, key);
         Self::current(&book, sid, now_secs()).map(|i| book.sessions[i].id)
     }
@@ -306,7 +307,7 @@ impl MemoryStore {
         command: Option<&str>,
     ) {
         let starts = !touched.is_empty() || command.is_some();
-        let mut mem = self.mem.lock().unwrap();
+        let mut mem = crate::util::lock(&self.mem);
         let mut book = self.load(&mem, key);
         let now = now_secs();
         let idx = match Self::current(&book, sid, now) {
@@ -333,7 +334,7 @@ impl MemoryStore {
             }
         }
         if s.path.is_empty() && !s.touched.is_empty() {
-            let keys: Vec<&str> = s.touched.keys().map(|k| k.as_str()).collect();
+            let keys: Vec<&str> = s.touched.keys().map(String::as_str).collect();
             s.path = common_dir(&keys);
         }
         if !label.is_empty() {
@@ -351,7 +352,7 @@ impl MemoryStore {
         sid: Option<&str>,
         note: Note,
     ) -> Result<u64, String> {
-        let mut mem = self.mem.lock().unwrap();
+        let mut mem = crate::util::lock(&self.mem);
         let mut book = self.load(&mem, key);
         let now = now_secs();
         let idx = match note.id {
@@ -392,7 +393,7 @@ impl MemoryStore {
     }
 
     pub fn book(&self, key: &str) -> Book {
-        let mem = self.mem.lock().unwrap();
+        let mem = crate::util::lock(&self.mem);
         let mut b = self.load(&mem, key);
         b.sessions
             .sort_by_key(|s| std::cmp::Reverse((s.updated, s.id)));
@@ -401,7 +402,7 @@ impl MemoryStore {
 
     /// Forget one session, or all (`id = None`). Returns how many were removed.
     pub fn forget(&self, key: &str, id: Option<u64>) -> usize {
-        let mut mem = self.mem.lock().unwrap();
+        let mut mem = crate::util::lock(&self.mem);
         let mut book = self.load(&mem, key);
         let before = book.sessions.len();
         match id {
@@ -449,7 +450,7 @@ impl MemoryStore {
 pub fn line(s: &Session) -> String {
     let mut l = format!("#{} {}", s.id, &fmt_time(s.updated)[..10]);
     if !s.path.is_empty() {
-        l.push_str(&format!(" [{}]", s.path));
+        let _ = write!(l, " [{}]", s.path);
     }
     l.push(' ');
     l.push_str(if s.title.is_empty() {
@@ -465,7 +466,7 @@ pub fn line(s: &Session) -> String {
         extra.push(format!("{} files changed", s.touched.len()));
     }
     if !extra.is_empty() {
-        l.push_str(&format!(" ({})", extra.join(", ")));
+        let _ = write!(l, " ({})", extra.join(", "));
     }
     l
 }
@@ -485,20 +486,20 @@ pub fn detail(s: &Session) -> String {
         s.tool_calls
     );
     if !s.path.is_empty() {
-        o.push_str(&format!(", path {}", s.path));
+        let _ = write!(o, ", path {}", s.path);
     }
     o.push('\n');
     if !s.summary.is_empty() {
-        o.push_str(&format!("summary:\n{}\n", s.summary));
+        let _ = writeln!(o, "summary:\n{}", s.summary);
     }
     if !s.open.is_empty() {
         o.push_str("open:\n");
         for i in &s.open {
-            o.push_str(&format!("- {i}\n"));
+            let _ = writeln!(o, "- {i}");
         }
     }
     if !s.files.is_empty() {
-        o.push_str(&format!("key files: {}\n", s.files.join(", ")));
+        let _ = writeln!(o, "key files: {}", s.files.join(", "));
     }
     if !s.touched.is_empty() {
         let t: Vec<String> = s
@@ -512,7 +513,7 @@ pub fn detail(s: &Session) -> String {
                 }
             })
             .collect();
-        o.push_str(&format!("changed via tools: {}\n", t.join(", ")));
+        let _ = writeln!(o, "changed via tools: {}", t.join(", "));
     }
     if !s.commands.is_empty() {
         let t: Vec<String> = s
@@ -520,7 +521,7 @@ pub fn detail(s: &Session) -> String {
             .iter()
             .map(|(c, n)| format!("{c} ×{n}"))
             .collect();
-        o.push_str(&format!("commands: {}\n", t.join(", ")));
+        let _ = writeln!(o, "commands: {}", t.join(", "));
     }
     o
 }

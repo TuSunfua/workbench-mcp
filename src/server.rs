@@ -68,10 +68,7 @@ impl AppState {
         let dd = cfg.server.data_dir.clone();
         let guard = PathGuard::new(&cfg, config_path)?;
         for (name, root) in guard.roots() {
-            if dd.starts_with(root)
-                || std::fs::canonicalize(&dd)
-                    .map(|d| d.starts_with(root))
-                    .unwrap_or(false)
+            if dd.starts_with(root) || std::fs::canonicalize(&dd).is_ok_and(|d| d.starts_with(root))
             {
                 tracing::warn!("data_dir is inside workspace '{name}'; it is still blocked from tools, but keep it outside");
             }
@@ -180,7 +177,7 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
-        .map(|h| h.to_ascii_lowercase());
+        .map(str::to_ascii_lowercase);
     let host_ok = match &host {
         Some(h) => app.allowed_hosts.iter().any(|a| a == h),
         None => req.uri().host().is_some(),
@@ -193,10 +190,8 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
         .get(header::ORIGIN)
         .and_then(|o| o.to_str().ok())
     {
-        if origin != "null" && !app.allowed_origins.iter().any(|a| a == origin) {
-            return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
-        }
-        if origin == "null" {
+        // "null" is a sandboxed/opaque origin: never trusted, even if listed.
+        if origin == "null" || !app.allowed_origins.iter().any(|a| a == origin) {
             return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
         }
     }

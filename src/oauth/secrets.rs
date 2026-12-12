@@ -74,26 +74,44 @@ impl Secrets {
     }
 
     /// Verify a 6-digit code within ±1 step; a code is never accepted twice.
+    #[cfg(test)]
     pub fn verify_totp(&self, code: &str, now: u64) -> bool {
+        self.totp_step(code, now)
+            .is_some_and(|step| self.commit_totp(step))
+    }
+
+    /// The time step a correct, unused code belongs to (0 when TOTP is off).
+    /// Nothing is consumed: call [`Secrets::commit_totp`] once the password
+    /// has been checked too, so a wrong password does not burn the owner's
+    /// code for the rest of its window.
+    pub fn totp_step(&self, code: &str, now: u64) -> Option<u64> {
         let Some(key) = &self.totp_key else {
-            return true;
+            return Some(0);
         };
         let code = code.trim();
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
+            return None;
         }
-        let Ok(given) = code.parse::<u32>() else {
-            return false;
-        };
+        let given = code.parse::<u32>().ok()?;
         let step = now / 30;
-        let mut last = self.last_totp_step.lock().unwrap();
-        for s in [step.saturating_sub(1), step, step + 1] {
-            if s > *last && totp_code(key, s) == given {
-                *last = s;
-                return true;
-            }
+        let last = *crate::util::lock(&self.last_totp_step);
+        [step.saturating_sub(1), step, step + 1]
+            .into_iter()
+            .find(|&s| s > last && totp_code(key, s) == given)
+    }
+
+    /// Mark a step as used. False if it (or a later one) was used meanwhile.
+    pub fn commit_totp(&self, step: u64) -> bool {
+        if self.totp_key.is_none() {
+            return true;
         }
-        false
+        let mut last = crate::util::lock(&self.last_totp_step);
+        if step > *last {
+            *last = step;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -111,10 +129,10 @@ pub fn totp_code(key: &[u8], step: u64) -> u32 {
     mac.update(&step.to_be_bytes());
     let h = mac.finalize().into_bytes();
     let off = (h[19] & 0x0f) as usize;
-    let bin = ((h[off] as u32 & 0x7f) << 24)
-        | ((h[off + 1] as u32) << 16)
-        | ((h[off + 2] as u32) << 8)
-        | (h[off + 3] as u32);
+    let bin = ((u32::from(h[off]) & 0x7f) << 24)
+        | (u32::from(h[off + 1]) << 16)
+        | (u32::from(h[off + 2]) << 8)
+        | u32::from(h[off + 3]);
     bin % 1_000_000
 }
 
@@ -125,7 +143,7 @@ pub fn base32_encode(data: &[u8]) -> String {
     let mut buf: u32 = 0;
     let mut bits = 0;
     for &b in data {
-        buf = (buf << 8) | b as u32;
+        buf = (buf << 8) | u32::from(b);
         bits += 8;
         while bits >= 5 {
             out.push(B32[((buf >> (bits - 5)) & 31) as usize] as char);
@@ -201,5 +219,12 @@ mod tests {
         assert!(s.verify_totp(&code, now));
         assert!(!s.verify_totp(&code, now), "replay must fail");
         assert!(!s.verify_totp("12345", now));
+        // A correct code is not used up until it is committed.
+        let next = now + 30;
+        let code = format!("{:06}", totp_code(&key, next / 30));
+        let step = s.totp_step(&code, next).unwrap();
+        assert_eq!(s.totp_step(&code, next), Some(step));
+        assert!(s.commit_totp(step));
+        assert!(!s.commit_totp(step));
     }
 }

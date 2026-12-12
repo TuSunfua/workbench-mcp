@@ -27,13 +27,14 @@ impl CommandPolicy {
                     }
                     p.clone()
                 }
-                None => match which(&r.program) {
-                    Some(p) => p,
-                    None => {
+                None => {
+                    if let Some(p) = which(&r.program) {
+                        p
+                    } else {
                         tracing::warn!(program = %r.program, "not found on PATH; rule disabled");
                         continue;
                     }
-                },
+                }
             };
             out.push(CompiledRule {
                 rule: r.clone(),
@@ -128,13 +129,32 @@ impl CommandPolicy {
     }
 }
 
+/// Is `arg` one of the denied options, in any spelling the program accepts?
+/// Git (like most parse-options programs) takes unambiguous abbreviations of
+/// long options (`--no-veri`), `--opt=value`, attached short values (`-cX`)
+/// and bundled short flags (`-qan`), so all of those count as a match. This
+/// errs on the side of refusing: `-mnew` is refused if `-n` is denied (use
+/// `-m new`).
 fn denied(deny: &[String], arg: &str) -> bool {
     deny.iter().any(|d| {
-        arg == d
-            || (d.starts_with("--") && arg.starts_with(d.as_str()) && arg[d.len()..].starts_with('='))
-            // short option with attached value, e.g. -cfoo for -c
-            || (d.len() == 2 && d.starts_with('-') && !d.starts_with("--")
-                && arg.starts_with(d.as_str()) && !arg.starts_with("--"))
+        if let Some(name) = d.strip_prefix("--") {
+            let Some(given) = arg.strip_prefix("--") else {
+                return false;
+            };
+            let given = given.split_once('=').map_or(given, |(n, _)| n);
+            given == name || (given.len() >= 2 && name.starts_with(given))
+        } else if let Some(flag) = d.strip_prefix('-').filter(|f| f.len() == 1) {
+            let Some(group) = arg.strip_prefix('-').filter(|g| !g.starts_with('-')) else {
+                return false;
+            };
+            // `-c`, `-cVALUE`, or `-qc`/`-qcVALUE` (a bundle up to the flag).
+            group.starts_with(flag)
+                || group
+                    .find(flag)
+                    .is_some_and(|i| group[..i].bytes().all(|b| b.is_ascii_alphabetic()))
+        } else {
+            arg == d
+        }
     })
 }
 
@@ -151,9 +171,7 @@ pub fn which(program: &str) -> Option<PathBuf> {
 
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(test)]
@@ -170,7 +188,7 @@ mod tests {
     }
 
     fn a(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+        v.iter().map(|s| (*s).to_string()).collect()
     }
 
     #[test]
@@ -212,6 +230,28 @@ mod tests {
         assert!(p
             .check(Mode::ReadWrite, "git", &a(&["log", "-ccore.x=y"]))
             .is_err());
+    }
+
+    #[test]
+    fn deny_catches_abbreviations_and_bundles() {
+        let d = a(&["--no-verify", "--output", "-n", "-c"]);
+        for arg in [
+            "--no-verify",
+            "--no-veri",
+            "--no-v",
+            "--output=/tmp/x",
+            "--outp=/tmp/x",
+            "-n",
+            "-qan",
+            "-qanm",
+            "-cfoo",
+            "-pc",
+        ] {
+            assert!(denied(&d, arg), "{arg} should be denied");
+        }
+        for arg in ["--name-only", "-m", "-q", "-mx", "--stat", "x-n", "---n"] {
+            assert!(!denied(&d, arg), "{arg} should pass");
+        }
     }
 
     #[test]

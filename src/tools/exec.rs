@@ -6,6 +6,7 @@
 //! the full capture is kept for paging with `read_output`.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ impl OutputStore {
     }
 
     fn put(&self, stdout: String, stderr: String) -> u64 {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::util::lock(&self.inner);
         g.0 += 1;
         let id = g.0;
         g.1.push_back(Captured { id, stdout, stderr });
@@ -48,13 +49,20 @@ impl OutputStore {
         id
     }
 
-    fn get(&self, id: u64, stderr: bool, offset: usize, limit: usize) -> Option<(String, usize)> {
-        let g = self.inner.lock().unwrap();
+    /// A slice of a stored stream: (text, actual start offset, total bytes).
+    fn get(
+        &self,
+        id: u64,
+        stderr: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(String, usize, usize)> {
+        let g = crate::util::lock(&self.inner);
         let c = g.1.iter().find(|c| c.id == id)?;
         let s = if stderr { &c.stderr } else { &c.stdout };
         let start = ceil_boundary(s, offset.min(s.len()));
         let end = floor_boundary(s, start.saturating_add(limit).min(s.len()));
-        Some((s[start..end].to_string(), s.len()))
+        Some((s[start..end].to_string(), start, s.len()))
     }
 }
 
@@ -163,30 +171,37 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
     let out_task = tokio::spawn(read_capped(child.stdout.take().unwrap(), cap));
     let err_task = tokio::spawn(read_capped(child.stderr.take().unwrap(), cap));
 
-    let status = match tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await {
-        Ok(s) => Some(s.map_err(ToolError::io)?),
-        Err(_) => {
-            if let Some(pid) = pid {
-                // Kill the whole process group, including grandchildren.
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
+    // The child leads its own process group: killing the group also ends
+    // grandchildren (a forked server, a stray watcher), on timeout and after a
+    // normal exit alike, so nothing the agent started outlives its command.
+    let kill_group = || {
+        if let Some(pgid) = pid.and_then(|p| i32::try_from(p).ok()) {
+            // SAFETY: plain syscall on a process group id this call created.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
             }
-            let _ = child.kill().await;
-            None
         }
     };
+    let status =
+        if let Ok(s) = tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await {
+            kill_group();
+            Some(s.map_err(ToolError::io)?)
+        } else {
+            kill_group();
+            let _ = child.kill().await;
+            None
+        };
     // Grandchildren may keep pipes open; don't wait forever for EOF.
     let grace = Duration::from_secs(2);
     let (out, out_total) = tokio::time::timeout(grace, out_task)
         .await
         .ok()
-        .and_then(|r| r.ok())
+        .and_then(std::result::Result::ok)
         .unwrap_or_default();
     let (err, err_total) = tokio::time::timeout(grace, err_task)
         .await
         .ok()
-        .and_then(|r| r.ok())
+        .and_then(std::result::Result::ok)
         .unwrap_or_default();
     let elapsed = started.elapsed().as_secs_f64();
 
@@ -205,12 +220,13 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
         shell_quote(&a.args)
     );
     if out_total > out.len() || err_total > err.len() {
-        header.push_str(&format!(
-            "[capture capped at {} per stream; {} stdout / {} stderr bytes produced]\n",
+        let _ = writeln!(
+            header,
+            "[capture capped at {} per stream; {} stdout / {} stderr bytes produced]",
             crate::util::human_size(cap as u64),
             out_total,
             err_total
-        ));
+        );
     }
 
     let budget = lim.max_output_chars.saturating_sub(header.len() + 200);
@@ -241,7 +257,7 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
     if stdout.is_empty() && stderr.is_empty() {
         text.push_str("(no output)\n");
     }
-    let ok = status.map(|s| s.success()).unwrap_or(false);
+    let ok = status.is_some_and(|s| s.success());
     if ok {
         Ok(text)
     } else {
@@ -304,14 +320,14 @@ pub fn read_output(app: &AppState, a: ReadOutputArgs) -> ToolResult {
         .limit
         .unwrap_or(app.cfg.limits.max_output_chars - 200)
         .clamp(100, app.cfg.limits.max_output_chars - 200);
-    let (chunk, total) = app
+    let (chunk, start, total) = app
         .outputs
         .get(a.id, stderr, a.offset, limit)
         .ok_or_else(|| ToolError::msg("unknown output id (only recent outputs are kept)"))?;
-    let end = a.offset + chunk.len();
-    let mut s = format!("[bytes {}-{} of {}]\n{}", a.offset, end, total, chunk);
+    let end = start + chunk.len();
+    let mut s = format!("[bytes {start}-{end} of {total}]\n{chunk}");
     if end < total {
-        s.push_str(&format!("\n[more: offset={end}]\n"));
+        let _ = writeln!(s, "\n[more: offset={end}]");
     }
     Ok(s)
 }

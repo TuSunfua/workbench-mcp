@@ -28,7 +28,7 @@ impl Audit {
         if let (Some(obj), Value::Object(extra)) = (line.as_object_mut(), fields) {
             obj.extend(extra);
         }
-        let _g = self.lock.lock().unwrap();
+        let _g = crate::util::lock(&self.lock);
         if let Ok(meta) = std::fs::metadata(&self.path) {
             if meta.len() > MAX_BYTES {
                 let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));

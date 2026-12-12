@@ -20,7 +20,7 @@ impl Window {
 
     /// Count one event; false if the limit for the current window is exceeded.
     pub fn hit(&self) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::util::lock(&self.inner);
         if g.0.elapsed() >= self.period {
             *g = (Instant::now(), 0);
         }
@@ -33,7 +33,7 @@ impl Window {
 
     /// True if the window is currently exhausted (without counting).
     pub fn exhausted(&self) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = crate::util::lock(&self.inner);
         if g.0.elapsed() >= self.period {
             *g = (Instant::now(), 0);
         }
@@ -41,7 +41,7 @@ impl Window {
     }
 
     pub fn seconds_left(&self) -> u64 {
-        let g = self.inner.lock().unwrap();
+        let g = crate::util::lock(&self.inner);
         self.period.saturating_sub(g.0.elapsed()).as_secs()
     }
 }

@@ -2,6 +2,7 @@
 //! and TOTP secret are in `auth.toml` inside `data_dir` (mode 0600).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -166,7 +167,7 @@ pub fn default_deny_patterns() -> Vec<String> {
         "**/.gemini/google_accounts.json",
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(|s| (*s).to_string())
     .collect()
 }
 
@@ -319,7 +320,7 @@ pub struct ContextProfile {
 }
 
 fn strs(v: &[&str]) -> Vec<String> {
-    v.iter().map(|x| x.to_string()).collect()
+    v.iter().map(|x| (*x).to_string()).collect()
 }
 
 pub fn builtin_profiles() -> BTreeMap<String, ContextProfile> {
@@ -475,9 +476,7 @@ fn default_mode() -> Mode {
 }
 
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -519,7 +518,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let u = url::Url::parse(&self.server.public_url).context("server.public_url")?;
-        let local = matches!(u.host_str(), Some("localhost") | Some("127.0.0.1"));
+        let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1"));
         if u.scheme() != "https" && !local {
             bail!("server.public_url must be https:// (Cloudflare Tunnel gives you TLS)");
         }
@@ -611,24 +610,24 @@ impl Config {
 /// A starter config written by `init`.
 pub fn starter_config(public_url: &str, data_dir: &Path, roots: &[PathBuf]) -> String {
     let mut s = String::new();
-    s.push_str(&format!(
+    let _ = write!(s,
         "# workbench-mcp configuration. See config.example.toml for every option.\n\n\
          [server]\nbind = \"127.0.0.1:8787\"\npublic_url = \"{}\"\ndata_dir = \"{}\"\n\
          # read_only: list/read/search + read-only commands. read_write: also edit files and run all allowlisted commands.\n\
          mode = \"read_only\"\n\n",
         public_url,
         data_dir.display()
-    ));
+    );
     for (i, r) in roots.iter().enumerate() {
         let name = r
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("root{i}"));
-        s.push_str(&format!(
-            "[[workspace]]\nname = \"{}\"\npath = \"{}\"\n\n",
+            .map_or_else(|| format!("root{i}"), |n| n.to_string_lossy().to_string());
+        let _ = writeln!(
+            s,
+            "[[workspace]]\nname = \"{}\"\npath = \"{}\"\n",
             name,
             r.display()
-        ));
+        );
     }
     s.push_str(DEFAULT_COMMANDS_TOML);
     s
@@ -650,7 +649,7 @@ deny_args = ["--output", "--ext-diff", "--textconv", "--exec", "--exec-path", "-
 program = "git"
 read_only = false
 subcommands = ["add", "commit", "restore", "switch", "checkout", "stash", "branch", "mv", "rm"]
-deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-verify"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-verify", "-n"]
 
 # [[command]]
 # program = "cargo"

@@ -48,7 +48,7 @@ fn session_header(headers: &HeaderMap) -> Result<Option<String>, Response> {
 /// Bind or check a session id. False when it belongs to another client.
 fn touch_session(app: &App, sid: &str, client_id: &str) -> bool {
     let now = crate::util::now_secs();
-    let mut m = app.mcp_sessions.lock().unwrap();
+    let mut m = crate::util::lock(&app.mcp_sessions);
     if let Some((c, seen)) = m.get_mut(sid) {
         if c != client_id {
             return false;
@@ -77,11 +77,10 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        })
-        .map(str::trim)
+        .and_then(|v| v.split_once(' '))
+        // The scheme name is case-insensitive (RFC 9110 §11.1).
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim())
 }
 
 /// DELETE /mcp: the client ends its MCP session.
@@ -94,7 +93,7 @@ pub async fn end_session(State(app): State<App>, headers: HeaderMap) -> Response
         Ok(None) => return (StatusCode::BAD_REQUEST, "missing Mcp-Session-Id").into_response(),
         Err(r) => return r,
     };
-    let mut m = app.mcp_sessions.lock().unwrap();
+    let mut m = crate::util::lock(&app.mcp_sessions);
     match m.get(&sid) {
         Some((c, _)) if *c == rec.client_id => {
             m.remove(&sid);
@@ -230,7 +229,7 @@ async fn process(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> O
                 .and_then(|v| v.as_str())
                 .map(|n| n.chars().take(80).collect::<String>());
             if let Some(n) = &info {
-                let mut m = app.client_info.lock().unwrap();
+                let mut m = crate::util::lock(&app.client_info);
                 if m.len() < 1000 {
                     m.insert(client_id.to_string(), n.clone());
                 }
@@ -255,12 +254,7 @@ async fn process(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> O
                 .unwrap_or("")
                 .to_string();
             let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-            if !app.tool_rate.hit() {
-                Ok(tool_result(
-                    "error: rate limit reached; slow down".into(),
-                    true,
-                ))
-            } else {
+            if app.tool_rate.hit() {
                 let summary = summarize(&args);
                 let t = Instant::now();
                 let (text, is_error) = crate::tools::call(app, &name, args, client_id, sid).await;
@@ -276,6 +270,11 @@ async fn process(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> O
                     }),
                 );
                 Ok(tool_result(text, is_error))
+            } else {
+                Ok(tool_result(
+                    "error: rate limit reached; slow down".into(),
+                    true,
+                ))
             }
         }
         _ => Err((-32601, "method not found")),

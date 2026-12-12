@@ -1,5 +1,7 @@
 //! `search`: regex/literal content search, gitignore-aware, grouped output.
 
+use std::fmt::Write as _;
+
 use globset::GlobBuilder;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
@@ -74,16 +76,16 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
     let walker = WalkBuilder::new(&r.abs)
         .hidden(!a.hidden)
         .follow_links(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
+        .sort_by_file_name(std::cmp::Ord::cmp)
         .build();
     'files: for entry in walker.flatten() {
-        if entry.path_is_symlink() || !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+        if entry.path_is_symlink() || !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
         let p = entry.path();
         if let Some(g) = &glob {
             let rel = p.strip_prefix(&r.abs).unwrap_or(p);
-            let name_match = p.file_name().map(|n| g.is_match(n)).unwrap_or(false);
+            let name_match = p.file_name().is_some_and(|n| g.is_match(n));
             if !g.is_match(rel) && !name_match {
                 continue;
             }
@@ -107,7 +109,7 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
         files += 1;
         let name = app.guard.display_abs(p);
         if a.files_only {
-            out.push_str(&format!("{name} ({})\n", hits.len()));
+            let _ = writeln!(out, "{name} ({})", hits.len());
             matches += hits.len();
             if matches >= max || out.len() >= budget {
                 truncated = true;
@@ -131,19 +133,20 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
                     out.push_str("  --\n");
                 }
             }
-            let from = last_printed.map(|lp| (lp + 1).max(start)).unwrap_or(start);
+            let from = last_printed.map_or(start, |lp| (lp + 1).max(start));
             for (i, line) in lines.iter().enumerate().take(end + 1).skip(from) {
                 let sep = if i == h || re.is_match(line) && hits.binary_search(&i).is_ok() {
                     ':'
                 } else {
                     '-'
                 };
-                out.push_str(&format!(
-                    "  {}{} {}\n",
+                let _ = writeln!(
+                    out,
+                    "  {}{} {}",
                     i + 1,
                     sep,
                     clip_line(line.trim_end(), 400)
-                ));
+                );
             }
             last_printed = Some(end.max(last_printed.unwrap_or(0)));
         }

@@ -1,7 +1,9 @@
 //! File tools: list_dir, read_file, find_files, edit_file, write_file.
 //! All outputs are compact plain text designed to spend few tokens.
 
-use std::io::{BufRead, BufReader, Read};
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Seek};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use globset::GlobBuilder;
@@ -45,7 +47,7 @@ pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
         .max_depth(Some(depth))
         .hidden(!a.hidden)
         .follow_links(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
+        .sort_by_file_name(std::cmp::Ord::cmp)
         .build();
     for entry in walker.flatten() {
         if entry.depth() == 0 {
@@ -64,18 +66,19 @@ pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
         let name = entry.file_name().to_string_lossy();
         let ft = entry.file_type();
         if entry.path_is_symlink() {
-            out.push_str(&format!("{indent}  {name} -> (symlink)\n"));
-        } else if ft.map(|t| t.is_dir()).unwrap_or(false) {
-            out.push_str(&format!("{indent}  {name}/\n"));
+            let _ = writeln!(out, "{indent}  {name} -> (symlink)");
+        } else if ft.is_some_and(|t| t.is_dir()) {
+            let _ = writeln!(out, "{indent}  {name}/");
         } else {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push_str(&format!("{indent}  {name} {}\n", human_size(size)));
+            let size = entry.metadata().map_or(0, |m| m.len());
+            let _ = writeln!(out, "{indent}  {name} {}", human_size(size));
         }
     }
     if total > shown {
-        out.push_str(&format!(
-            "[{shown} of {total} entries shown; narrow `path` or lower `depth`]\n"
-        ));
+        let _ = writeln!(
+            out,
+            "[{shown} of {total} entries shown; narrow `path` or lower `depth`]"
+        );
     }
     Ok(out)
 }
@@ -97,9 +100,19 @@ fn d_true() -> bool {
 
 pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
     let r = app.guard.resolve(&a.path, Intent::Existing)?;
-    let meta = std::fs::metadata(&r.abs).map_err(ToolError::io)?;
+    // O_NONBLOCK so a FIFO cannot hang the call at open(); regular files
+    // ignore the flag. The type check then runs on the opened file itself.
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&r.abs)
+        .map_err(ToolError::io)?;
+    let meta = f.metadata().map_err(ToolError::io)?;
     if meta.is_dir() {
         return Err(ToolError::msg("is a directory; use list_dir"));
+    }
+    if !meta.is_file() {
+        return Err(ToolError::msg("not a regular file"));
     }
     let lim = &app.cfg.limits;
     let offset = a.offset.unwrap_or(1).max(1);
@@ -107,17 +120,40 @@ pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
         .limit
         .unwrap_or(lim.default_read_lines)
         .clamp(1, lim.max_read_lines);
-    let mut f = std::fs::File::open(&r.abs).map_err(ToolError::io)?;
-    let mut head = [0u8; 8192];
-    let n = f.read(&mut head).map_err(ToolError::io)?;
-    if head[..n].contains(&0) {
+    // Files up to max_file_bytes are read once (lines + hash); larger ones are
+    // streamed and get no hash.
+    let small = meta.len() <= lim.max_file_bytes;
+    let data = if small {
+        let mut d = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        f.read_to_end(&mut d).map_err(ToolError::io)?;
+        Some(d)
+    } else {
+        None
+    };
+    let binary = if let Some(d) = &data {
+        d[..d.len().min(8192)].contains(&0)
+    } else {
+        let mut head = [0u8; 8192];
+        let n = f.read(&mut head).map_err(ToolError::io)?;
+        f.rewind().map_err(ToolError::io)?;
+        head[..n].contains(&0)
+    };
+    if binary {
         return Err(ToolError::msg(format!(
             "binary file ({}), not shown",
             human_size(meta.len())
         )));
     }
-    let f = std::fs::File::open(&r.abs).map_err(ToolError::io)?;
-    let reader = BufReader::new(f);
+    // Short content hash so an edit made elsewhere can be checked with
+    // apply_patch(expect_sha256=...) before it is written back.
+    let hash = data
+        .as_deref()
+        .map(|d| format!(" sha256={}", super::patch::sha12(d)))
+        .unwrap_or_default();
+    let reader: Box<dyn BufRead + '_> = match &data {
+        Some(d) => Box::new(std::io::Cursor::new(d.as_slice())),
+        None => Box::new(BufReader::new(f)),
+    };
     let mut body = String::new();
     let mut line_no = 0usize;
     let mut last_shown = 0usize;
@@ -134,7 +170,7 @@ pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
         if line_no >= offset + limit || body.len() >= budget {
             more = true;
             // Count the rest only for reasonably sized files.
-            if meta.len() > lim.max_file_bytes || bytes_read > lim.max_file_bytes {
+            if !small || bytes_read > lim.max_file_bytes {
                 break;
             }
             continue;
@@ -143,14 +179,14 @@ pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
         let text = text.strip_suffix('\r').unwrap_or(&text);
         let text = clip_line(text, MAX_LINE_CHARS);
         if a.line_numbers {
-            body.push_str(&format!("{line_no}|{text}\n"));
+            let _ = writeln!(body, "{line_no}|{text}");
         } else {
             body.push_str(&text);
             body.push('\n');
         }
         last_shown = line_no;
     }
-    let total = if more && (meta.len() > lim.max_file_bytes) {
+    let total = if more && !small {
         format!(">{line_no}")
     } else {
         line_no.to_string()
@@ -163,15 +199,6 @@ pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
             offset
         ));
     }
-    // Short content hash so an edit made elsewhere can be checked with
-    // apply_patch(expect_sha256=...) before it is written back.
-    let hash = if meta.len() <= lim.max_file_bytes {
-        std::fs::read(&r.abs)
-            .map(|d| format!(" sha256={}", super::patch::sha12(&d)))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
     let mut out = format!(
         "{} lines {}-{} of {}{}\n",
         r.display(&app.guard),
@@ -182,7 +209,7 @@ pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
     );
     out.push_str(&body);
     if more {
-        out.push_str(&format!("[more: offset={}]\n", last_shown + 1));
+        let _ = writeln!(out, "[more: offset={}]", last_shown + 1);
     }
     Ok(out)
 }
@@ -212,7 +239,7 @@ pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
     for entry in WalkBuilder::new(&r.abs)
         .hidden(!a.hidden)
         .follow_links(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
+        .sort_by_file_name(std::cmp::Ord::cmp)
         .build()
         .flatten()
     {
@@ -232,7 +259,7 @@ pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
         }
         n += 1;
         out.push_str(&app.guard.display_abs(p));
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        if entry.file_type().is_some_and(|t| t.is_dir()) {
             out.push('/');
         }
         out.push('\n');
@@ -241,7 +268,7 @@ pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
         return Ok("no matches".into());
     }
     if more {
-        out.push_str(&format!("[stopped at {max} results]\n"));
+        let _ = writeln!(out, "[stopped at {max} results]");
     }
     Ok(out)
 }
@@ -391,9 +418,7 @@ pub(crate) fn write_atomic(
         path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
         crate::util::random_token(6)
     ));
-    let mode = meta
-        .map(|m| m.permissions().mode() & 0o7777)
-        .unwrap_or(0o644);
+    let mode = meta.map_or(0o644, |m| m.permissions().mode() & 0o777);
     let res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)

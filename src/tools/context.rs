@@ -13,6 +13,7 @@
 //! secret-looking strings are redacted, files inside workspaces still go
 //! through the normal path guard, and nothing here can write.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -257,8 +258,7 @@ impl<'a> Ctx<'a> {
             .home
             .as_ref()
             .and_then(|h| p.strip_prefix(h).ok())
-            .map(|r| r.to_string_lossy().to_string())
-            .unwrap_or_else(|| label.clone());
+            .map_or_else(|| label.clone(), |r| r.to_string_lossy().to_string());
         let kind = kind_of(&rel);
         out.push(Entry {
             label,
@@ -428,7 +428,7 @@ fn summary(text: &str) -> String {
             .map(|l| l.trim_start_matches('#').trim().to_string())
             .unwrap_or_default()
     });
-    crate::util::clip_line(&d, 160).to_string()
+    crate::util::clip_line(&d, 160).clone()
 }
 
 /// `@path/to/file.md` imports in CLAUDE.md (Claude Code syntax).
@@ -494,7 +494,7 @@ pub fn client_hints(app: &AppState, client_id: &str) -> Vec<String> {
             }
         }
     }
-    if let Some(n) = app.client_info.lock().unwrap().get(client_id) {
+    if let Some(n) = crate::util::lock(&app.client_info).get(client_id) {
         h.push(n.clone());
     }
     h
@@ -533,7 +533,7 @@ pub fn agent_context(app: &AppState, a: ContextArgs, client_id: &str) -> ToolRes
         let text = read_md(&ctx, e);
         match text {
             Some(t) if e.kind.inline() && body.len() + t.len() < budget => {
-                body.push_str(&format!("=== {} ===\n{}\n", e.label, t.trim_end()));
+                let _ = writeln!(body, "=== {} ===\n{}", e.label, t.trim_end());
                 for imp in imports(&t, &e.abs) {
                     extra_imports.push(imp);
                 }
@@ -578,14 +578,15 @@ pub fn agent_context(app: &AppState, a: ContextArgs, client_id: &str) -> ToolRes
     out.push('\n');
     out.push_str(&body);
     if !index.is_empty() {
-        out.push_str(&format!(
-            "\n--- on demand: agent_context(agent=\"{name}\", file=\"<path>\") ---\n"
-        ));
+        let _ = writeln!(
+            out,
+            "\n--- on demand: agent_context(agent=\"{name}\", file=\"<path>\") ---"
+        );
         for (k, label, note) in index {
             if note.is_empty() {
-                out.push_str(&format!("{:<7} {label}\n", k.word()));
+                let _ = writeln!(out, "{:<7} {label}", k.word());
             } else {
-                out.push_str(&format!("{:<7} {label} — {note}\n", k.word()));
+                let _ = writeln!(out, "{:<7} {label} — {note}", k.word());
             }
         }
     }

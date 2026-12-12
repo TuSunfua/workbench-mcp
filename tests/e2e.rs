@@ -192,7 +192,8 @@ async fn connect(e: &Env, step_offset: u64) -> (String, String, String) {
         .unwrap()
         .to_string();
 
-    // Wrong password.
+    // Wrong password with the right code: refused, and the code stays usable.
+    let code = format!("{:06}", totp_code(&e.key, now_secs() / 30 + step_offset));
     let (s, _, html) = send(
         &e.app,
         req("POST", "/authorize")
@@ -201,7 +202,7 @@ async fn connect(e: &Env, step_offset: u64) -> (String, String, String) {
             .body(Body::from(form(&[
                 ("pending", &pending),
                 ("password", "nope"),
-                ("totp", "000000"),
+                ("totp", &code),
                 ("action", "approve"),
             ])))
             .unwrap(),
@@ -210,8 +211,7 @@ async fn connect(e: &Env, step_offset: u64) -> (String, String, String) {
     assert_eq!(s, StatusCode::OK);
     assert!(html.contains("Wrong password"));
 
-    // Right password + TOTP (a code is single-use, so later logins use the next step).
-    let code = format!("{:06}", totp_code(&e.key, now_secs() / 30 + step_offset));
+    // Right password + the same code (single-use, so later logins use the next step).
     let (s, h, _) = send(
         &e.app,
         req("POST", "/authorize")
@@ -880,6 +880,29 @@ async fn redirect_allowlist_and_cimd() {
         html.contains("local app") && html.contains("localhost:4321"),
         "{html}"
     );
+    // Opening the consent page stores nothing: only an approval does.
+    let state = std::fs::read_to_string(e.data.join("state.json")).unwrap_or_default();
+    assert!(!state.contains("claude-code-client-metadata"), "{state}");
+    // A PKCE challenge must be base64url.
+    let q = form(&[
+        ("response_type", "code"),
+        (
+            "client_id",
+            "https://claude.ai/oauth/claude-code-client-metadata",
+        ),
+        ("redirect_uri", "http://localhost:4321/callback"),
+        ("code_challenge", &"!".repeat(43)),
+        ("code_challenge_method", "S256"),
+    ]);
+    let (s, h, _) = send(
+        &e.app,
+        req("GET", &format!("/authorize?{q}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(h["location"].to_str().unwrap().contains("invalid_request"));
     let (_, html) =
         authorize_page(&e, "https://evil.example/cimd", "https://evil.example/cb").await;
     assert!(html.contains("not allowed"), "{html}");
@@ -1067,4 +1090,33 @@ async fn session_memory_flow() {
     .await;
     assert!(t.contains("forgot 1"), "{t}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn special_files_and_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = setup();
+    let (_, access, _) = connect(&e, 0).await;
+    // A FIFO must be refused at once, not block the call forever.
+    let fifo = std::ffi::CString::new(e.ws.join("pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let read = tool(&e.app, &access, "read_file", json!({"path":"pipe"}));
+    let (txt, err) = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        .await
+        .expect("read_file on a FIFO must not hang");
+    assert!(err && txt.contains("not a regular file"), "{txt}");
+    // Rewriting a file never keeps setuid/setgid bits.
+    let f = e.ws.join("tool.sh");
+    std::fs::write(&f, "echo hi\n").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o6755)).unwrap();
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "write_file",
+        json!({"path":"tool.sh","content":"echo bye\n","overwrite":true}),
+    )
+    .await;
+    assert!(!err, "{txt}");
+    let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o755);
 }

@@ -107,7 +107,7 @@ deny_args = ["--output", "--ext-diff", "--textconv", "--exec", "--exec-path", "-
 program = "git"
 read_only = false
 subcommands = ["add", "commit", "restore", "switch", "checkout", "stash", "branch", "mv", "rm"]
-deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-verify"]
+deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "-c", "-C", "--no-verify", "-n"]
 
 # [[command]]
 # program = "cargo"

@@ -10,6 +10,7 @@ pub mod secrets;
 pub mod store;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -82,10 +83,7 @@ fn is_loopback(uri: &str) -> bool {
     match url::Url::parse(uri) {
         Ok(u) => {
             u.scheme() == "http"
-                && matches!(
-                    u.host_str(),
-                    Some("localhost") | Some("127.0.0.1") | Some("[::1]")
-                )
+                && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
                 && u.query().is_none()
                 && u.fragment().is_none()
                 && u.username().is_empty()
@@ -110,23 +108,30 @@ fn redirect_matches(app: &App, registered: &[String], given: &str) -> bool {
     if registered.iter().any(|r| r == given) {
         return true;
     }
-    if is_loopback(given) {
-        let g = url::Url::parse(given).unwrap();
-        return registered.iter().any(|r| {
-            is_loopback(r)
-                && url::Url::parse(r)
-                    .map(|r| r.host_str() == g.host_str() && r.path() == g.path())
-                    .unwrap_or(false)
-        });
-    }
-    false
+    let Some(g) = is_loopback(given)
+        .then(|| url::Url::parse(given).ok())
+        .flatten()
+    else {
+        return false;
+    };
+    registered.iter().any(|r| {
+        is_loopback(r)
+            && url::Url::parse(r)
+                .is_ok_and(|r| r.host_str() == g.host_str() && r.path() == g.path())
+    })
 }
 
+/// A client keeps working only while one of its redirect URIs (for a CIMD
+/// client: one the owner approved) is still allowed by the config.
 fn client_still_allowed(app: &App, c: &store::Client) -> bool {
-    if c.client_id.starts_with("https://") {
-        return true; // CIMD: the redirect was checked at /authorize
-    }
     c.redirect_uris.iter().any(|u| redirect_allowed(app, u))
+}
+
+/// A PKCE S256 challenge is base64url(SHA-256), i.e. 43 base64url characters.
+fn valid_challenge(c: &str) -> bool {
+    c.len() == 43
+        && c.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Client ID Metadata Document clients (the `client_id` is an https URL, e.g.
@@ -171,7 +176,7 @@ pub async fn register(State(app): State<App>, body: Bytes) -> Response {
                 .collect()
         })
         .unwrap_or_default();
-    if uris.is_empty() || uris.len() > 5 {
+    if uris.is_empty() || uris.len() > 5 || uris.iter().any(|u| u.len() > 512) {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_redirect_uri",
@@ -190,7 +195,7 @@ pub async fn register(State(app): State<App>, body: Bytes) -> Response {
     let name = v
         .get("client_name")
         .and_then(|n| n.as_str())
-        .map(String::from);
+        .map(|n| n.chars().take(100).collect::<String>());
     match app.store.register(name.clone(), uris.clone()) {
         Ok(c) => {
             app.audit.log(
@@ -283,7 +288,9 @@ pub async fn authorize_get(
             );
             return error_page(e);
         }
-        app.store.upsert_cimd(&client_id)
+        app.store
+            .client(&client_id)
+            .unwrap_or_else(|| store::Store::cimd(&client_id))
     } else {
         let Some(client) = app.store.client(&client_id) else {
             return error_page("Unknown client. Remove and re-add the connector in Claude.");
@@ -312,7 +319,9 @@ pub async fn authorize_get(
         return fail("unsupported_response_type", "only code is supported");
     }
     let challenge = q.get("code_challenge").cloned().unwrap_or_default();
-    if q.get("code_challenge_method").map(String::as_str) != Some("S256") || challenge.len() != 43 {
+    if q.get("code_challenge_method").map(String::as_str) != Some("S256")
+        || !valid_challenge(&challenge)
+    {
         return fail("invalid_request", "S256 PKCE is required");
     }
     if !resource_ok(&app, q.get("resource")) {
@@ -350,7 +359,8 @@ fn consent(app: &App, id: &str, p: &Pending, name: Option<&str>, err: Option<&st
         None => "An unnamed app".to_string(),
     };
     let mut body = String::new();
-    body.push_str(&format!(
+    let _ = write!(
+        body,
         "<p><b>{}</b> wants access to this machine.</p>\
          <ul><li>After approval you will be sent to: <b>{}</b></li>\
          <li>Access: {} mode, workspaces: {}</li></ul>",
@@ -368,19 +378,19 @@ fn consent(app: &App, id: &str, p: &Pending, name: Option<&str>, err: Option<&st
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-    ));
+    );
     if loopback {
         body.push_str("<p class=err>This is a local app (CLI/IDE agent). Only approve if you just started the connection yourself on that computer: any program there can listen on a localhost port.</p>");
     }
     if let Some(e) = err {
-        body.push_str(&format!("<p class=err>{}</p>", html_escape(e)));
+        let _ = write!(body, "<p class=err>{}</p>", html_escape(e));
     }
     let totp = if app.secrets.totp_enabled() {
         "<label>Authenticator code<input name=totp inputmode=numeric autocomplete=one-time-code pattern='[0-9]{6}' required></label>"
     } else {
         ""
     };
-    body.push_str(&format!(
+    let _ = write!(body,
         "<form method=post action=/authorize>\
          <input type=hidden name=pending value='{}'>\
          <label>Owner password<input type=password name=password autocomplete=current-password required autofocus></label>{}\
@@ -388,7 +398,7 @@ fn consent(app: &App, id: &str, p: &Pending, name: Option<&str>, err: Option<&st
          <button name=action value=deny formnovalidate class=sec>Deny</button></div></form>",
         html_escape(id),
         totp
-    ));
+    );
     (
         StatusCode::OK,
         Html(page("Connect to workbench-mcp", &body)),
@@ -415,7 +425,15 @@ pub async fn authorize_post(
         }
         return redirect_with(&p.redirect_uri, &pairs);
     }
-    let name = app.store.client(&p.client_id).and_then(|c| c.client_name);
+    let name = app
+        .store
+        .client(&p.client_id)
+        .or_else(|| {
+            p.client_id
+                .starts_with("https://")
+                .then(|| store::Store::cimd(&p.client_id))
+        })
+        .and_then(|c| c.client_name);
     if app.login_failures.exhausted() {
         return consent(
             &app,
@@ -432,10 +450,11 @@ pub async fn authorize_post(
     let totp = f.get("totp").cloned().unwrap_or_default();
     let secrets = Arc::clone(&app.secrets);
     let ok = tokio::task::spawn_blocking(move || {
-        // Evaluate both so timing does not reveal which factor failed.
+        // Evaluate both so timing does not reveal which factor failed; the
+        // TOTP step is only consumed once the password is known to be right.
         let pw = secrets.verify_password(&password);
-        let t = secrets.verify_totp(&totp, now_secs());
-        pw && t
+        let step = secrets.totp_step(&totp, now_secs());
+        pw && step.is_some_and(|s| secrets.commit_totp(s))
     })
     .await
     .unwrap_or(false);
@@ -454,6 +473,11 @@ pub async fn authorize_post(
     let Some(p) = app.store.take_pending(&id) else {
         return error_page("This request expired. Start the connection again from Claude.");
     };
+    if p.client_id.starts_with("https://") {
+        if let Err(e) = app.store.approve_cimd(&p.client_id, &p.redirect_uri) {
+            return error_page(e);
+        }
+    }
     let code = app.store.issue_code(&p);
     app.audit.log(
         "consent_approved",
@@ -495,11 +519,11 @@ pub async fn token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> R
         return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "unknown client");
     };
     if !client_still_allowed(&app, &client) {
-        // e.g. claude_code was removed from oauth.allowed_clients after it connected.
+        // Its redirect URI was removed from oauth.allowed_redirect_uris.
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
-            "this Claude app is no longer allowed by the server",
+            "this app is no longer allowed by the server",
         );
     }
     if !resource_ok(&app, f.get("resource")) {
@@ -511,13 +535,13 @@ pub async fn token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> R
     }
     let res = match f.get("grant_type").map(String::as_str) {
         Some("authorization_code") => app.store.exchange_code(
-            f.get("code").map(String::as_str).unwrap_or(""),
+            f.get("code").map_or("", String::as_str),
             &client_id,
-            f.get("redirect_uri").map(String::as_str).unwrap_or(""),
-            f.get("code_verifier").map(String::as_str).unwrap_or(""),
+            f.get("redirect_uri").map_or("", String::as_str),
+            f.get("code_verifier").map_or("", String::as_str),
         ),
         Some("refresh_token") => app.store.refresh(
-            f.get("refresh_token").map(String::as_str).unwrap_or(""),
+            f.get("refresh_token").map_or("", String::as_str),
             &client_id,
         ),
         _ => {

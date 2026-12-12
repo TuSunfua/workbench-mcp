@@ -7,6 +7,7 @@
 //! nothing is written. `expect_sha256` adds an exact check per file.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -178,7 +179,7 @@ pub fn parse(patch: &str) -> Result<Vec<FilePatch>, String> {
             // "\ No newline at end of file" markers right after the hunk body.
             while i < lines.len() && lines[i].starts_with('\\') {
                 // Applies to the line before it.
-                let prev = h.lines.last().map(|x| x.0).unwrap_or(' ');
+                let prev = h.lines.last().map_or(' ', |x| x.0);
                 match prev {
                     '-' => h.old_no_eol = true,
                     '+' => h.new_no_eol = true,
@@ -303,8 +304,7 @@ fn apply_hunks(
             let near = t
                 .lines
                 .get(want)
-                .map(|l| key(l).to_string())
-                .unwrap_or_else(|| "<end of file>".into());
+                .map_or_else(|| "<end of file>".into(), |l| key(l).to_string());
             return Err(format!(
                 "{path}: hunk {} (@@ -{}) does not match the file; it changed or the patch is \
                  against another version. Line {} is now: {}",
@@ -382,7 +382,7 @@ struct Planned {
 
 fn strip_ab(p: &str, other: Option<&str>) -> String {
     let ab = |s: &str| s.starts_with("a/") || s.starts_with("b/");
-    if ab(p) && other.map(ab).unwrap_or(true) {
+    if ab(p) && other.map_or(true, ab) {
         p[2..].to_string()
     } else {
         p.to_string()
@@ -471,7 +471,9 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
                 let text = String::from_utf8(data.clone())
                     .map_err(|_| ToolError::msg(format!("{rel}: not valid UTF-8")))?;
                 let (new, added, removed) = if matches!(op, Op::Delete) {
-                    if !f.hunks.is_empty() {
+                    if f.hunks.is_empty() {
+                        (vec![], 0, text.lines().count())
+                    } else {
                         let (left, _, removed) =
                             apply_hunks(&text, &f.hunks, &rel).map_err(ToolError::msg)?;
                         if !left.is_empty() {
@@ -480,8 +482,6 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
                             )));
                         }
                         (vec![], 0, removed)
-                    } else {
-                        (vec![], 0, text.lines().count())
                     }
                 } else {
                     let (t, ad, rm) = apply_hunks(&text, &f.hunks, &rel).map_err(ToolError::msg)?;
@@ -524,10 +524,7 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
         } else {
             format!(" sha256={}", sha12(&p.new))
         };
-        out.push_str(&format!(
-            "{tag} {} +{} -{}{hash}\n",
-            p.display, p.added, p.removed
-        ));
+        let _ = writeln!(out, "{tag} {} +{} -{}{hash}", p.display, p.added, p.removed);
     }
     if a.dry_run {
         return Ok(out);
@@ -543,12 +540,11 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
         };
         if let Err(e) = res {
             for d in done.iter().rev() {
-                let _ = match d.op {
-                    Op::Create => std::fs::remove_file(&d.abs).map_err(ToolError::io),
-                    _ => {
-                        let (data, meta) = d.old.as_ref().unwrap();
-                        write_atomic(&d.abs, data, Some(meta))
-                    }
+                let _ = if let Op::Create = d.op {
+                    std::fs::remove_file(&d.abs).map_err(ToolError::io)
+                } else {
+                    let (data, meta) = d.old.as_ref().unwrap();
+                    write_atomic(&d.abs, data, Some(meta))
                 };
             }
             let msg = match e {

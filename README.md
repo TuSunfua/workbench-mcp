@@ -180,9 +180,9 @@ Hoặc thủ công: `touch ~/.local/share/workbench-mcp/DISABLED` / `REVOKE`.
 
 **Xác thực (OAuth 2.1, theo yêu cầu connector của Claude)**
 - `401` + `WWW-Authenticate: Bearer resource_metadata=…` → RFC 9728 protected resource metadata → RFC 8414 AS metadata.
-- DCR (RFC 7591) và Client ID Metadata Document (client_id là URL https, như Claude Code) đều chỉ nhận redirect nằm trong allowlist hoặc loopback (`http://localhost|127.0.0.1:<cổng bất kỳ>`, khớp cùng path); tối đa 20 client, giới hạn 20 lần đăng ký/giờ. Server không tải metadata document về (không cần mạng ra ngoài); redirect mới là thứ quyết định mã đi đâu. Đổi allowlist sau này thì client cũ không refresh được nữa. Đăng ký client không cho quyền gì: mỗi kết nối vẫn phải được bạn duyệt.
-- Trang duyệt: tham số được giữ phía server (pending id), hiển thị tên client (đã escape, ghi rõ là tự khai) và host redirect, cảnh báo khi là app local (loopback). Mật khẩu kiểm bằng Argon2id, TOTP RFC 6238 ±1 bước, **mỗi mã chỉ dùng một lần**. Sai 5 lần/15 phút thì khoá form.
-- Code dùng một lần, sống 60 s, buộc PKCE S256, khớp `client_id` + `redirect_uri`, kiểm `resource` (RFC 8707), trả `iss` (RFC 9207).
+- DCR (RFC 7591) và Client ID Metadata Document (client_id là URL https, như Claude Code) đều chỉ nhận redirect nằm trong allowlist hoặc loopback (`http://localhost|127.0.0.1:<cổng bất kỳ>`, khớp cùng path); tối đa 20 client, giới hạn 20 lần đăng ký/giờ. Server không tải metadata document về (không cần mạng ra ngoài); redirect mới là thứ quyết định mã đi đâu. Client CIMD chỉ được lưu khi bạn bấm Approve (mở trang duyệt không ghi gì), kèm redirect bạn đã duyệt. Đổi allowlist sau này thì client cũ (cả DCR lẫn CIMD) không refresh được nữa. Đăng ký client không cho quyền gì: mỗi kết nối vẫn phải được bạn duyệt.
+- Trang duyệt: tham số được giữ phía server (pending id), hiển thị tên client (đã escape, ghi rõ là tự khai) và host redirect, cảnh báo khi là app local (loopback). Mật khẩu kiểm bằng Argon2id, TOTP RFC 6238 ±1 bước, **mỗi mã chỉ dùng một lần** (mã chỉ bị "dùng" khi mật khẩu cũng đúng, nên gõ sai mật khẩu vẫn thử lại được với cùng mã). Sai 5 lần/15 phút thì khoá form. Tối đa 1000 trang duyệt đang mở; quá thì bỏ cái cũ nhất, không xoá hết.
+- Code dùng một lần, sống 60 s, buộc PKCE S256 (challenge phải là 43 ký tự base64url), khớp `client_id` + `redirect_uri`, kiểm `resource` (RFC 8707), trả `iss` (RFC 9207).
 - Access token 1 giờ, refresh token 30 ngày, **xoay vòng mỗi lần refresh**; dùng lại refresh token cũ ⇒ thu hồi cả "family". Token ngẫu nhiên 256-bit, chỉ lưu hash.
 - Header: `Cache-Control: no-store`, CSP `default-src 'none'`, `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`. Kiểm Host và Origin.
 
@@ -191,14 +191,15 @@ Hoặc thủ công: `touch ~/.local/share/workbench-mcp/DISABLED` / `REVOKE`.
 - Deny list (không phân biệt hoa thường) áp dụng cả cho path yêu cầu lẫn path thật sau khi giải symlink: `.env*`, `.git/`, `.ssh/`, `.aws/`, `.kube/`, `.docker/config.json`, `.netrc`, `.npmrc`, `*.pem`, `*.key`, `id_*`, `*.tfstate`, `credentials*`… Thêm của bạn ở `[deny] extra`.
 - Deny list mặc định cũng chặn state của agent nếu workspace chứa home: `.claude.json`, `.claude/.credentials.json`, `.claude/settings.local.json`, `*.jsonl` trong `.claude/` và `.codex/`, `.codex/auth.json`, `.gemini/oauth_creds.json`.
 - Data dir và file config của server luôn bị chặn. Walker không đi theo symlink.
-- Ghi file atomic (file tạm + rename, `O_NOFOLLOW`), giữ quyền file cũ.
+- Ghi file atomic (file tạm + rename, `O_NOFOLLOW`), giữ quyền file cũ nhưng bỏ bit setuid/setgid/sticky.
+- `read_file` chỉ đọc file thường (FIFO, device, socket bị từ chối ngay, không treo), và đọc file một lần duy nhất.
 
 **Chạy lệnh**
 - Không bao giờ dùng shell (không pipe, redirect, `$()`); chương trình được resolve đường dẫn tuyệt đối lúc khởi động.
-- Rule: chương trình + subcommand đầu tiên + `deny_args` (vd. git: chặn `-c`, `-C`, `--output`, `--git-dir`, `--work-tree`, `--no-index`, `--ext-diff`, `--upload-pack`, `--no-verify`…). Chế độ read_only chỉ cho rule `read_only = true`.
+- Rule: chương trình + subcommand đầu tiên + `deny_args` (vd. git: chặn `-c`, `-C`, `--output`, `--git-dir`, `--work-tree`, `--no-index`, `--ext-diff`, `--upload-pack`, `--no-verify`/`-n`…). `deny_args` khớp mọi cách viết mà git chấp nhận: viết tắt (`--no-veri`), `--opt=giá trị`, giá trị dính liền (`-cX`) và cờ gộp (`-qan`). Cách này thiên về chặn nhầm: `-mnew` bị chặn khi `-n` bị cấm (viết `-m new`), và `git add -n` (dry run) cũng bị chặn. Chế độ read_only chỉ cho rule `read_only = true`.
 - Đối số trông như path (tuyệt đối, `~`, có `..`) phải nằm trong workspace; đối số trỏ vào file trong deny list bị chặn.
 - Môi trường sạch (`env_clear`): chỉ `PATH`, `HOME`, `LANG`, vài biến tắt màu/pager, cộng `pass_env`/`env` bạn khai báo — biến bí mật của bạn không lọt vào lệnh.
-- stdin đóng, process group riêng, timeout giết cả group, tối đa 4 lệnh song song, output giữ tối đa 8 MB/stream.
+- stdin đóng, process group riêng; khi lệnh xong hoặc quá timeout thì giết cả group (tiến trình con chạy nền không sống sót), tối đa 4 lệnh song song, output giữ tối đa 8 MB/stream.
 
 **Giới hạn khác**: body 4 MB, 240 tool call/phút, output tối đa 24 000 ký tự/lần.
 
@@ -221,11 +222,13 @@ Không chống được — hãy tự cân nhắc:
 - Race symlink (TOCTOU) đòi hỏi kẻ tấn công đã có quyền ghi vào workspace trên máy bạn.
 - Khoá đăng nhập là toàn cục (server một người dùng): kẻ lạ spam mật khẩu sai có thể khoá trang duyệt 15 phút (không vào được). Restart server để mở khoá; WAF/Access ở trên giảm nguy cơ này.
 - Ai có mật khẩu + điện thoại TOTP của bạn đều duyệt được kết nối.
+- Trạng thái "mã TOTP đã dùng" chỉ giữ trong RAM: restart server trong vòng ~90 giây thì một mã vừa dùng có thể dùng lại (vẫn cần đúng mật khẩu).
+- `/authorize` không cần đăng nhập; spam liên tục có thể đẩy trang duyệt của bạn ra (giới hạn 1000). Bật rate limit của Cloudflare cho `/authorize` và `/token` nếu lo.
 
 ## Phát triển
 
 ```bash
-cargo test                       # 37 unit test + 7 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, kill switch)
+cargo test                       # 40 unit test + 8 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, kill switch)
 cargo clippy --all-targets -- -D warnings
 RUST_LOG=workbench_mcp=debug workbench-mcp serve
 ```

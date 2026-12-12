@@ -1,5 +1,7 @@
 //! `session_memory` tool: an agent's own notes about its earlier sessions.
 
+use std::fmt::Write as _;
+
 use serde::Deserialize;
 
 use super::{ToolError, ToolResult};
@@ -30,7 +32,7 @@ pub fn book_key(app: &AppState, client_id: &str) -> (String, String) {
                 .store
                 .client(client_id)
                 .and_then(|c| c.client_name)
-                .or_else(|| app.client_info.lock().unwrap().get(client_id).cloned())
+                .or_else(|| crate::util::lock(&app.client_info).get(client_id).cloned())
                 .unwrap_or_else(|| "unnamed client".into());
             (format!("client:{client_id}"), label)
         }
@@ -103,13 +105,13 @@ pub fn session_memory(
                 .filter(|s| Some(s.id) != cur && related(&s.path, want))
                 .collect();
             if list.is_empty() && !want.is_empty() {
-                out.push_str(&format!("(none under '{want}'; showing all)\n"));
+                let _ = writeln!(out, "(none under '{want}'; showing all)");
                 list = book.sessions.iter().filter(|s| Some(s.id) != cur).collect();
             }
             let mut opens = String::new();
             for s in list.iter().filter(|s| !s.open.is_empty()).take(3) {
                 for i in &s.open {
-                    opens.push_str(&format!("  #{} {i}\n", s.id));
+                    let _ = writeln!(opens, "  #{} {i}", s.id);
                 }
             }
             let footer = "More: session_memory(action=get, id=N). Before you finish: \
@@ -127,7 +129,7 @@ pub fn session_memory(
                 shown += 1;
             }
             if shown < list.len() {
-                out.push_str(&format!("…{} older not shown\n", list.len() - shown));
+                let _ = writeln!(out, "…{} older not shown", list.len() - shown);
             }
             if !opens.is_empty() {
                 out.push_str("open items:\n");

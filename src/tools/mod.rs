@@ -5,6 +5,8 @@ pub mod patch;
 pub mod search;
 pub mod session;
 
+use std::fmt::Write as _;
+
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
@@ -232,20 +234,22 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
 pub fn server_info(app: &AppState) -> String {
     let mut s = String::from("workbench-mcp ");
     s.push_str(env!("CARGO_PKG_VERSION"));
-    s.push_str(&format!(
-        "\nmode: {}\nroots (relative paths use the first; others via '@name/path'):\n",
+    let _ = writeln!(
+        s,
+        "\nmode: {}\nroots (relative paths use the first; others via '@name/path'):",
         match app.cfg.server.mode {
             Mode::ReadOnly => "read_only",
             Mode::ReadWrite => "read_write",
         }
-    ));
+    );
     for (i, (n, p)) in app.guard.roots().iter().enumerate() {
-        s.push_str(&format!(
-            "  {}@{} = {}\n",
+        let _ = writeln!(
+            s,
+            "  {}@{} = {}",
             if i == 0 { "*" } else { " " },
             n,
             p.display()
-        ));
+        );
     }
     s.push_str("commands:\n");
     s.push_str(&app.policy.describe(app.cfg.server.mode));

@@ -153,7 +153,7 @@ impl PathGuard {
         for (i, (_, r)) in self.roots.iter().enumerate() {
             if p.starts_with(r) {
                 let len = r.as_os_str().len();
-                if best.map(|(_, l)| len > l).unwrap_or(true) {
+                if best.map_or(true, |(_, l)| len > l) {
                     best = Some((i, len));
                 }
             }
@@ -255,22 +255,19 @@ fn canonicalize_partial(p: &Path) -> Result<PathBuf, PathError> {
     let mut existing = p.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
-        match std::fs::symlink_metadata(&existing) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() && !tail.is_empty() {
-                    // A dangling symlink in the middle: refuse rather than guess.
-                    if std::fs::canonicalize(&existing).is_err() {
-                        return Err(PathError::Invalid);
-                    }
-                }
-                break;
-            }
-            Err(_) => {
-                let name = existing.file_name().ok_or(PathError::Invalid)?.to_owned();
-                tail.push(name);
-                if !existing.pop() {
+        if let Ok(meta) = std::fs::symlink_metadata(&existing) {
+            if meta.file_type().is_symlink() && !tail.is_empty() {
+                // A dangling symlink in the middle: refuse rather than guess.
+                if std::fs::canonicalize(&existing).is_err() {
                     return Err(PathError::Invalid);
                 }
+            }
+            break;
+        } else {
+            let name = existing.file_name().ok_or(PathError::Invalid)?.to_owned();
+            tail.push(name);
+            if !existing.pop() {
+                return Err(PathError::Invalid);
             }
         }
     }

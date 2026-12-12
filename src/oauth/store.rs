@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::util::{now_secs, random_token, sha256_b64};
+use crate::util::{lock, now_secs, random_token, sha256_b64};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Client {
@@ -93,6 +93,9 @@ pub enum GrantError {
 
 const CODE_TTL: u64 = 60;
 const PENDING_TTL: u64 = 600;
+/// Open consent pages; plenty for one owner, and a flood has to outpace the
+/// 10-minute TTL by more than 1.5 requests a second to push one out.
+const MAX_PENDING: usize = 1000;
 
 impl Store {
     pub fn open(
@@ -136,33 +139,35 @@ impl Store {
         }
     }
 
+    /// Make room for one more client: evict the oldest one without live tokens.
+    fn make_room(&self, g: &mut Inner) -> Result<(), &'static str> {
+        if g.p.clients.len() < self.max_clients {
+            return Ok(());
+        }
+        let live: std::collections::HashSet<&str> =
+            g.p.refresh
+                .values()
+                .map(|r| r.client_id.as_str())
+                .chain(g.p.access.values().map(|a| a.client_id.as_str()))
+                .collect();
+        let victim =
+            g.p.clients
+                .values()
+                .filter(|c| !live.contains(c.client_id.as_str()))
+                .min_by_key(|c| c.created_at)
+                .map(|c| c.client_id.clone())
+                .ok_or("too many registered clients")?;
+        g.p.clients.remove(&victim);
+        Ok(())
+    }
+
     pub fn register(
         &self,
         client_name: Option<String>,
         redirect_uris: Vec<String>,
     ) -> Result<Client, &'static str> {
-        let mut g = self.inner.lock().unwrap();
-        if g.p.clients.len() >= self.max_clients {
-            // Evict the oldest client that has no live tokens.
-            let live: std::collections::HashSet<String> =
-                g.p.refresh
-                    .values()
-                    .map(|r| r.client_id.clone())
-                    .chain(g.p.access.values().map(|a| a.client_id.clone()))
-                    .collect();
-            let victim =
-                g.p.clients
-                    .values()
-                    .filter(|c| !live.contains(&c.client_id))
-                    .min_by_key(|c| c.created_at)
-                    .map(|c| c.client_id.clone());
-            match victim {
-                Some(v) => {
-                    g.p.clients.remove(&v);
-                }
-                None => return Err("too many registered clients"),
-            }
-        }
+        let mut g = lock(&self.inner);
+        self.make_room(&mut g)?;
         let client = Client {
             client_id: format!("wb_{}", random_token(18)),
             client_name: client_name.map(|n| n.chars().take(100).collect()),
@@ -174,42 +179,68 @@ impl Store {
         Ok(client)
     }
 
-    /// Record a Client ID Metadata Document client (its id is an https URL) so
-    /// the code/refresh exchange can find it. The caller has already checked
-    /// that its redirect URI belongs to an allowed Claude app.
-    pub fn upsert_cimd(&self, client_id: &str) -> Client {
-        let mut g = self.inner.lock().unwrap();
-        if let Some(c) = g.p.clients.get(client_id) {
-            return c.clone();
-        }
-        let host = if client_id == "https://claude.ai/oauth/claude-code-client-metadata" {
+    /// A Client ID Metadata Document client (its id is an https URL), built
+    /// without storing anything: `/authorize` is unauthenticated, so a client
+    /// is only persisted once the owner approves it ([`Store::approve_cimd`]).
+    pub fn cimd(client_id: &str) -> Client {
+        let name = if client_id == "https://claude.ai/oauth/claude-code-client-metadata" {
             Some("Claude Code".to_string())
         } else {
             url::Url::parse(client_id)
                 .ok()
                 .and_then(|u| u.host_str().map(String::from))
         };
-        let client = Client {
+        Client {
             client_id: client_id.to_string(),
-            client_name: host,
+            client_name: name,
             redirect_uris: vec![],
             created_at: now_secs(),
-        };
-        g.p.clients.insert(client.client_id.clone(), client.clone());
+        }
+    }
+
+    /// Persist an approved CIMD client together with the redirect URI the
+    /// owner approved, so the refresh grant can re-check it against the
+    /// allowlist later (like a registered client).
+    pub fn approve_cimd(&self, client_id: &str, redirect_uri: &str) -> Result<(), &'static str> {
+        let mut g = lock(&self.inner);
+        if !g.p.clients.contains_key(client_id) {
+            self.make_room(&mut g)?;
+        }
+        let c =
+            g.p.clients
+                .entry(client_id.to_string())
+                .or_insert_with(|| Self::cimd(client_id));
+        if !c.redirect_uris.iter().any(|u| u == redirect_uri) {
+            if c.redirect_uris.len() >= 5 {
+                c.redirect_uris.remove(0);
+            }
+            c.redirect_uris.push(redirect_uri.to_string());
+        }
         self.save(&mut g);
-        client
+        Ok(())
     }
 
     pub fn client(&self, client_id: &str) -> Option<Client> {
-        self.inner.lock().unwrap().p.clients.get(client_id).cloned()
+        lock(&self.inner).p.clients.get(client_id).cloned()
     }
 
     pub fn create_pending(&self, p: Pending) -> String {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock(&self.inner);
         let now = now_secs();
-        g.pending.retain(|_, v| now - v.created < PENDING_TTL);
-        if g.pending.len() > 100 {
-            g.pending.clear();
+        g.pending
+            .retain(|_, v| now.saturating_sub(v.created) < PENDING_TTL);
+        // Bounded, but never wiped: drop only the oldest request, so a flood of
+        // /authorize calls cannot cancel the owner's consent page.
+        while g.pending.len() >= MAX_PENDING {
+            let Some(oldest) = g
+                .pending
+                .iter()
+                .min_by_key(|(_, v)| v.created)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            g.pending.remove(&oldest);
         }
         let id = random_token(24);
         g.pending.insert(id.clone(), p);
@@ -217,23 +248,23 @@ impl Store {
     }
 
     pub fn pending(&self, id: &str) -> Option<Pending> {
-        let g = self.inner.lock().unwrap();
-        g.pending
+        lock(&self.inner)
+            .pending
             .get(id)
-            .filter(|p| now_secs() - p.created < PENDING_TTL)
+            .filter(|p| now_secs().saturating_sub(p.created) < PENDING_TTL)
             .cloned()
     }
 
     pub fn take_pending(&self, id: &str) -> Option<Pending> {
-        let mut g = self.inner.lock().unwrap();
-        g.pending
+        lock(&self.inner)
+            .pending
             .remove(id)
-            .filter(|p| now_secs() - p.created < PENDING_TTL)
+            .filter(|p| now_secs().saturating_sub(p.created) < PENDING_TTL)
     }
 
     pub fn issue_code(&self, p: &Pending) -> String {
         let code = random_token(32);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock(&self.inner);
         let now = now_secs();
         g.codes.retain(|_, c| c.expires_at > now);
         g.codes.insert(
@@ -288,7 +319,7 @@ impl Store {
         redirect_uri: &str,
         verifier: &str,
     ) -> Result<TokenResponse, GrantError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock(&self.inner);
         // Single use: removed whether or not the rest succeeds.
         let rec = g
             .codes
@@ -332,7 +363,7 @@ impl Store {
         refresh_token: &str,
         client_id: &str,
     ) -> Result<TokenResponse, GrantError> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock(&self.inner);
         let h = sha256_b64(refresh_token);
         let rec =
             g.p.refresh
@@ -365,7 +396,7 @@ impl Store {
     }
 
     pub fn validate_access(&self, token: &str) -> Option<AccessRec> {
-        let g = self.inner.lock().unwrap();
+        let g = lock(&self.inner);
         let rec = g.p.access.get(&sha256_b64(token))?;
         if rec.expires_at <= now_secs() || !g.p.clients.contains_key(&rec.client_id) {
             return None;
@@ -374,7 +405,7 @@ impl Store {
     }
 
     pub fn revoke_all(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock(&self.inner);
         g.p.access.clear();
         g.p.refresh.clear();
         g.codes.clear();
@@ -472,5 +503,42 @@ mod tests {
         let (_, t) = flow(&s);
         s.revoke_all();
         assert!(s.validate_access(&t.access_token).is_none());
+    }
+
+    #[test]
+    fn pending_is_bounded_without_wiping() {
+        let s = Store::open(None, 3600, 3600, 5).unwrap();
+        let mk = |created| Pending {
+            client_id: "c".into(),
+            redirect_uri: "r".into(),
+            state: None,
+            code_challenge: "x".into(),
+            scope: "mcp".into(),
+            created,
+        };
+        let now = now_secs();
+        let first = s.create_pending(mk(now - 5));
+        let mut last = String::new();
+        for _ in 0..MAX_PENDING + 3 {
+            last = s.create_pending(mk(now));
+        }
+        assert!(s.pending(&first).is_none(), "oldest is evicted");
+        assert!(s.pending(&last).is_some(), "the rest stay");
+        assert_eq!(lock(&s.inner).pending.len(), MAX_PENDING);
+    }
+
+    #[test]
+    fn cimd_clients_persist_only_on_approval() {
+        let s = Store::open(None, 3600, 3600, 1).unwrap();
+        let id = "https://claude.ai/oauth/claude-code-client-metadata";
+        assert_eq!(Store::cimd(id).client_name.as_deref(), Some("Claude Code"));
+        assert!(s.client(id).is_none());
+        s.approve_cimd(id, "http://localhost:1/cb").unwrap();
+        s.approve_cimd(id, "http://localhost:1/cb").unwrap();
+        assert_eq!(s.client(id).unwrap().redirect_uris.len(), 1);
+        // max_clients = 1: an idle client is evicted to make room.
+        s.approve_cimd("https://a.example/m", "http://localhost:2/cb")
+            .unwrap();
+        assert!(s.client(id).is_none());
     }
 }
