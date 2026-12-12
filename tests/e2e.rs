@@ -1120,3 +1120,83 @@ async fn special_files_and_modes() {
     let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o755);
 }
+
+/// Is a process gone (or only a zombie waiting to be reaped)?
+fn gone(pid: &str) -> bool {
+    match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+        Err(_) => true,
+        Ok(st) => st
+            .rsplit(')')
+            .next()
+            .is_some_and(|rest| rest.trim_start().starts_with('Z')),
+    }
+}
+
+async fn wait_gone(pid: &str) -> bool {
+    for _ in 0..50 {
+        if gone(pid) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn commands_leave_nothing_behind() {
+    if workbench_mcp::policy::command::which("sh").is_none() {
+        return;
+    }
+    let e = setup_with("[[command]]\nprogram = \"sh\"\n");
+    let (_, access, _) = connect(&e, 0).await;
+    // A background grandchild dies with its command.
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"sh","args":["-c","sleep 300 & echo $!"]}),
+    )
+    .await;
+    assert!(!err, "{txt}");
+    let pid = txt.lines().last().unwrap().to_string();
+    assert!(wait_gone(&pid).await, "grandchild {pid} survived");
+
+    // A cancelled request (client gone) kills the whole group too.
+    let pidfile = e.ws.join("pid");
+    let call = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"sh","args":["-c","sleep 300 & echo $! > pid; wait"]}),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(800), call)
+            .await
+            .is_err()
+    );
+    let pid = std::fs::read_to_string(&pidfile).unwrap();
+    assert!(
+        wait_gone(&pid).await,
+        "cancelled command's child {pid} survived"
+    );
+
+    // Limits: no core dumps, a file-size cap and a lower CPU priority.
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"sh","args":["-c","ulimit -c; ulimit -f; read s < /proc/self/stat; echo $s"]}),
+    )
+    .await;
+    assert!(!err, "{txt}");
+    let lines: Vec<&str> = txt.lines().skip(1).collect();
+    assert_eq!(lines[0], "0", "{txt}");
+    assert_eq!(lines[1], (4096u64 * 1024 * 1024 / 512).to_string(), "{txt}");
+    let nice = lines[2]
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(16);
+    assert_eq!(nice, Some("10"), "{txt}");
+}

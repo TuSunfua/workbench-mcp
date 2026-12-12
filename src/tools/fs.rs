@@ -33,6 +33,9 @@ pub struct ListArgs {
     hidden: bool,
 }
 
+/// list_dir stops counting entries beyond the listing after this many.
+const MAX_COUNTED: usize = 100_000;
+
 pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
     let r = app.guard.resolve(&a.path, Intent::Existing)?;
     if !r.abs.is_dir() {
@@ -43,6 +46,9 @@ pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
     let mut out = format!("{}/\n", r.display(&app.guard));
     let mut shown = 0usize;
     let mut total = 0usize;
+    let mut capped = false;
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(app.cfg.limits.walk_budget_secs);
     let walker = WalkBuilder::new(&r.abs)
         .max_depth(Some(depth))
         .hidden(!a.hidden)
@@ -59,6 +65,11 @@ pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
         }
         total += 1;
         if shown >= max {
+            // Past the listing, only count, and only up to a point.
+            if total >= MAX_COUNTED || std::time::Instant::now() > deadline {
+                capped = true;
+                break;
+            }
             continue;
         }
         shown += 1;
@@ -75,9 +86,10 @@ pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
         }
     }
     if total > shown {
+        let more = if capped { "more than " } else { "" };
         let _ = writeln!(
             out,
-            "[{shown} of {total} entries shown; narrow `path` or lower `depth`]"
+            "[{shown} of {more}{total} entries shown; narrow `path` or lower `depth`]"
         );
     }
     Ok(out)

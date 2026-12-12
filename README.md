@@ -13,7 +13,7 @@ Claude (claude.ai) ──HTTPS──> Cloudflare ──tunnel──> cloudflared
 - **Tiết kiệm token**: đọc theo khoảng dòng, search gom theo file, tree gọn, sửa bằng thay chuỗi hoặc **một unified diff cho nhiều file** (không gửi lại cả file), output lệnh dài chỉ trả đầu + đuôi và có `read_output` để xem tiếp; file kiến thức agent chỉ gửi nguyên văn phần memory/rules, còn skills/agents/commands chỉ liệt kê một dòng; mọi kết quả có trần `max_output_chars`.
 - **Hiểu cách bạn làm việc**: `agent_context` nạp CLAUDE.md / AGENTS.md / GEMINI.md / rules / skills / memory của đúng agent đang kết nối, chỉ đọc, đã che chuỗi giống secret.
 - **Nhớ phiên làm việc**: mỗi connector có sổ ghi nhớ riêng (`session_memory`): đầu phiên xem lại các phiên trước và việc còn dở, cuối phiên lưu một ghi chú ngắn; server tự ghi file nào đã sửa, lệnh nào đã chạy.
-- **Hiệu năng**: Rust + tokio + axum, binary ~5 MB, phiên MCP nhẹ (`Mcp-Session-Id` chỉ để gom tool call, không giữ kết nối), tool file chạy trên blocking pool, walker dùng crate `ignore` của ripgrep (tôn trọng `.gitignore`).
+- **Hiệu năng**: Rust + tokio + axum, binary ~5 MB, phiên MCP nhẹ (`Mcp-Session-Id` chỉ để gom tool call, không giữ kết nối), tool file chạy trên blocking pool, walker dùng crate `ignore` của ripgrep (tôn trọng `.gitignore`). Đo trên máy 4 nhân: lúc rảnh ~7 MB RAM, 5 luồng, 10 file descriptor, CPU gần 0.
 
 ## Tool cho Claude
 
@@ -199,9 +199,17 @@ Hoặc thủ công: `touch ~/.local/share/workbench-mcp/DISABLED` / `REVOKE`.
 - Rule: chương trình + subcommand đầu tiên + `deny_args` (vd. git: chặn `-c`, `-C`, `--output`, `--git-dir`, `--work-tree`, `--no-index`, `--ext-diff`, `--upload-pack`, `--no-verify`/`-n`…). `deny_args` khớp mọi cách viết mà git chấp nhận: viết tắt (`--no-veri`), `--opt=giá trị`, giá trị dính liền (`-cX`) và cờ gộp (`-qan`). Cách này thiên về chặn nhầm: `-mnew` bị chặn khi `-n` bị cấm (viết `-m new`), và `git add -n` (dry run) cũng bị chặn. Chế độ read_only chỉ cho rule `read_only = true`.
 - Đối số trông như path (tuyệt đối, `~`, có `..`) phải nằm trong workspace; đối số trỏ vào file trong deny list bị chặn.
 - Môi trường sạch (`env_clear`): chỉ `PATH`, `HOME`, `LANG`, vài biến tắt màu/pager, cộng `pass_env`/`env` bạn khai báo — biến bí mật của bạn không lọt vào lệnh.
-- stdin đóng, process group riêng; khi lệnh xong hoặc quá timeout thì giết cả group (tiến trình con chạy nền không sống sót), tối đa 4 lệnh song song, output giữ tối đa 8 MB/stream.
+- stdin đóng, process group riêng. Cả group bị giết khi lệnh xong, khi quá timeout, khi client ngắt kết nối giữa chừng, và khi server nhận SIGTERM/Ctrl-C (server thoát ngay, không chờ lệnh). Không còn tiến trình mồ côi.
+- Mỗi lệnh chạy với `nice` 10 (không tranh CPU với máy bạn), không tạo core dump, mỗi file ghi tối đa 4 GB (`RLIMIT_FSIZE`); giới hạn bộ nhớ ảo (`RLIMIT_AS`) có thể bật bằng `command_max_memory_mb`.
+- Tối đa 4 lệnh song song, output giữ tối đa 8 MB/stream; kho output cho `read_output` giữ tối đa 32 lần chạy và 64 MB tổng.
 
-**Giới hạn khác**: body 4 MB, 240 tool call/phút, output tối đa 24 000 ký tự/lần.
+**Tài nguyên**
+- Body 4 MB, 240 tool call/phút, output tối đa 24 000 ký tự/lần.
+- Tối đa 32 request HTTP cùng lúc (dư thì trả 503 ngay), mỗi request có hạn giờ (`max_command_timeout_secs` + 60 s).
+- Tối đa 8 tool file chạy cùng lúc, dư thì xếp hàng; runtime dùng 2–4 luồng worker, blocking pool tối đa 64 luồng, luồng rảnh tự thu sau 30 s.
+- `search` và `list_dir` có ngân sách 20 s mỗi lần duyệt; `search` dừng sau khi đọc 512 MB nội dung, `list_dir` dừng đếm sau 100 000 mục.
+- Đĩa: `audit.log` xoay vòng ở 10 MB (tối đa ~20 MB); `state.json` chỉ giữ 8 refresh token đã dùng mỗi kết nối và 10 kết nối mỗi client; bộ nhớ phiên chỉ ghi khi có thay đổi, lần đọc file chỉ được ghi nhận tối đa 1 lần/phút.
+- Đo tải (24 search song song + 36 lệnh in 20 MB): RAM đỉnh 163 MB (bản cũ 382 MB), còn lại 135 MB (bản cũ 369 MB).
 
 ## Mô hình mối đe doạ (đọc kỹ)
 
@@ -228,7 +236,7 @@ Không chống được — hãy tự cân nhắc:
 ## Phát triển
 
 ```bash
-cargo test                       # 40 unit test + 8 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, kill switch)
+cargo test                       # 42 unit test + 9 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, dọn tiến trình, kill switch)
 cargo clippy --all-targets -- -D warnings
 RUST_LOG=workbench_mcp=debug workbench-mcp serve
 ```

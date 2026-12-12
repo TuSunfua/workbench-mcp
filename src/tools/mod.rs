@@ -289,11 +289,15 @@ pub async fn call(
             let name2 = name.to_string();
             let cid = client_id.to_string();
             let sid2 = sid.map(String::from);
-            tokio::task::spawn_blocking(move || {
-                sync_call(&app2, &name2, args, &cid, sid2.as_deref())
-            })
-            .await
-            .unwrap_or_else(|_| Err(ToolError::msg("internal error")))
+            // Backpressure: at most max_concurrent_tools file tools at once.
+            match app.tool_sem.acquire().await {
+                Ok(_permit) => tokio::task::spawn_blocking(move || {
+                    sync_call(&app2, &name2, args, &cid, sid2.as_deref())
+                })
+                .await
+                .unwrap_or_else(|_| Err(ToolError::msg("internal error"))),
+                Err(_) => Err(ToolError::msg("server is shutting down")),
+            }
         }
     };
     if let Ok(t) = &res {

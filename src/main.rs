@@ -107,7 +107,15 @@ fn main() -> Result<()> {
             let cfg = Config::load(&config_path)?;
             let secrets = Secrets::load(&server::auth_file(&cfg.server.data_dir))?;
             let app = AppState::new(cfg, secrets, Some(&config_path), true)?;
+            // The server is I/O bound and file tools run on the blocking pool
+            // (bounded by limits.max_concurrent_tools), so a few workers do.
+            let workers = std::thread::available_parallelism()
+                .map_or(2, std::num::NonZero::get)
+                .clamp(2, 4);
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .max_blocking_threads(64)
+                .thread_keep_alive(std::time::Duration::from_secs(30))
                 .enable_all()
                 .build()?
                 .block_on(server::serve(app))

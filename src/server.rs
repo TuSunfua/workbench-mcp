@@ -34,6 +34,12 @@ pub struct AppState {
     pub token_rate: Window,
     pub outputs: OutputStore,
     pub cmd_sem: Semaphore,
+    /// Bounds file tools on the blocking pool (they wait for a permit).
+    pub tool_sem: Semaphore,
+    /// Bounds HTTP requests in flight (excess gets 503).
+    req_sem: Semaphore,
+    /// Process groups of running commands, killed on shutdown.
+    pub procs: crate::tools::exec::ProcRegistry,
     /// MCP `clientInfo.name` per OAuth client, for picking a context profile.
     pub client_info: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Session notes per client (`session_memory`).
@@ -111,8 +117,11 @@ impl AppState {
             login_failures: Window::new(o.max_login_failures, Duration::from_secs(900)),
             registrations: Window::new(o.registrations_per_hour, Duration::from_secs(3600)),
             token_rate: Window::new(120, Duration::from_secs(60)),
-            outputs: OutputStore::new(lim.output_store_entries),
+            outputs: OutputStore::new(lim.output_store_entries, lim.output_store_bytes),
             cmd_sem: Semaphore::new(lim.max_concurrent_commands.max(1)),
+            tool_sem: Semaphore::new(lim.max_concurrent_tools),
+            req_sem: Semaphore::new(lim.max_inflight_requests),
+            procs: crate::tools::exec::ProcRegistry::default(),
             client_info: Default::default(),
             memory: crate::memory::MemoryStore::new(
                 persist.then_some(dd.as_path()),
@@ -210,7 +219,21 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
         app.audit.log("revoke_all", json!({}));
         tracing::warn!("all tokens revoked");
     }
-    let mut resp = next.run(req).await;
+    let Ok(_permit) = app.req_sem.try_acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            "server busy",
+        )
+            .into_response();
+    };
+    // Every request, body upload included, has a deadline. A cancelled
+    // command is cleaned up by its process-group guard.
+    let deadline = Duration::from_secs(app.cfg.limits.max_command_timeout_secs + 60);
+    let mut resp = match tokio::time::timeout(deadline, next.run(req)).await {
+        Ok(r) => r,
+        Err(_) => (StatusCode::GATEWAY_TIMEOUT, "request timed out").into_response(),
+    };
     let h = resp.headers_mut();
     h.insert(
         "x-content-type-options",
@@ -241,9 +264,25 @@ pub async fn serve(app: App) -> anyhow::Result<()> {
         "start",
         json!({"bind": addr.to_string(), "mode": app.cfg.server.mode}),
     );
-    axum::serve(listener, router(app))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // On SIGTERM/Ctrl-C: kill every running command (its whole process
+    // group), stop accepting, and give open requests 10 s to finish.
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
+    let app2 = Arc::clone(&app);
+    let server = axum::serve(listener, router(app)).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let n = app2.procs.kill_all();
+        if n > 0 {
+            tracing::info!("killed {n} running command(s)");
+        }
+        let _ = stopped_tx.send(());
+    });
+    tokio::select! {
+        r = server => r?,
+        () = async {
+            let _ = stopped_rx.await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        } => tracing::warn!("open requests did not finish in 10 s; exiting"),
+    }
     Ok(())
 }
 

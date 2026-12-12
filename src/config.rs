@@ -77,6 +77,23 @@ pub struct Limits {
     pub capture_bytes: usize,
     /// How many full command outputs are kept for `read_output`.
     pub output_store_entries: usize,
+    /// Total bytes those stored outputs may use (oldest dropped first).
+    pub output_store_bytes: usize,
+    /// File tools (read, search, list, patch…) running at once; more wait.
+    pub max_concurrent_tools: usize,
+    /// HTTP requests handled at once; more get 503 right away.
+    pub max_inflight_requests: usize,
+    /// Wall-clock budget for one directory walk (search, list_dir).
+    pub walk_budget_secs: u64,
+    /// Scheduling priority of commands (`nice`, 0-19); builds then never
+    /// starve your desktop or the server itself.
+    pub command_nice: i32,
+    /// Address-space limit per command process in MiB (`RLIMIT_AS`, 0 = off).
+    /// Off by default: compilers and JIT runtimes reserve far more virtual
+    /// memory than they use.
+    pub command_max_memory_mb: u64,
+    /// Largest file a command may write, in MiB (`RLIMIT_FSIZE`, 0 = off).
+    pub command_max_file_mb: u64,
 }
 
 impl Default for Limits {
@@ -94,6 +111,13 @@ impl Default for Limits {
             max_concurrent_commands: 4,
             capture_bytes: 8 * 1024 * 1024,
             output_store_entries: 32,
+            output_store_bytes: 64 * 1024 * 1024,
+            max_concurrent_tools: 8,
+            max_inflight_requests: 32,
+            walk_budget_secs: 20,
+            command_nice: 10,
+            command_max_memory_mb: 0,
+            command_max_file_mb: 4096,
         }
     }
 }
@@ -549,8 +573,15 @@ impl Config {
                 bail!("refusing to expose / as a workspace root");
             }
         }
-        if self.limits.max_output_chars < 1000 {
+        let l = &self.limits;
+        if l.max_output_chars < 1000 {
             bail!("limits.max_output_chars must be >= 1000");
+        }
+        if !(0..=19).contains(&l.command_nice) {
+            bail!("limits.command_nice must be 0-19");
+        }
+        if l.max_concurrent_tools == 0 || l.max_inflight_requests == 0 || l.walk_budget_secs == 0 {
+            bail!("limits.max_concurrent_tools, max_inflight_requests and walk_budget_secs must be > 0");
         }
         for u in &self.oauth.allowed_redirect_uris {
             let p = url::Url::parse(u).with_context(|| format!("oauth redirect {u}"))?;

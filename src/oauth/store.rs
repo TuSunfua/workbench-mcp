@@ -96,6 +96,10 @@ const PENDING_TTL: u64 = 600;
 /// Open consent pages; plenty for one owner, and a flood has to outpace the
 /// 10-minute TTL by more than 1.5 requests a second to push one out.
 const MAX_PENDING: usize = 1000;
+/// Used refresh tokens kept per family to detect reuse of a stolen one.
+const KEEP_USED_REFRESH: usize = 8;
+/// Connections (token families) kept per client; the oldest is revoked.
+const MAX_FAMILIES_PER_CLIENT: usize = 10;
 
 impl Store {
     pub fn open(
@@ -128,7 +132,7 @@ impl Store {
         inner.p.access.retain(|_, a| a.expires_at > now);
         inner.p.refresh.retain(|_, r| r.expires_at > now);
         if let Some(path) = &self.path {
-            match serde_json::to_vec_pretty(&inner.p) {
+            match serde_json::to_vec(&inner.p) {
                 Ok(data) => {
                     if let Err(e) = crate::util::write_private_atomic(path, &data) {
                         tracing::error!("saving OAuth state: {e}");
@@ -350,6 +354,21 @@ impl Store {
         if !crate::util::ct_eq(&sha256_b64(verifier), &rec.code_challenge) {
             return Err(GrantError::InvalidGrant("PKCE verification failed"));
         }
+        // Each approval starts a family; a client keeps its newest few.
+        let mut fams: Vec<(u64, String)> = Vec::new();
+        for r in g.p.refresh.values().filter(|r| r.client_id == client_id) {
+            match fams.iter_mut().find(|(_, f)| *f == r.family) {
+                Some(e) => e.0 = e.0.max(r.expires_at),
+                None => fams.push((r.expires_at, r.family.clone())),
+            }
+        }
+        if fams.len() >= MAX_FAMILIES_PER_CLIENT {
+            fams.sort_unstable();
+            for (_, f) in &fams[..=fams.len() - MAX_FAMILIES_PER_CLIENT] {
+                g.p.refresh.retain(|_, r| r.family != *f);
+                g.p.access.retain(|_, a| a.family != *f);
+            }
+        }
         let family = random_token(12);
         let resp = self.mint(&mut g, client_id, &family, &rec.scope);
         self.save(&mut g);
@@ -386,10 +405,26 @@ impl Store {
         if rec.expires_at <= now_secs() {
             return Err(GrantError::InvalidGrant("refresh token expired"));
         }
-        g.p.refresh.get_mut(&h).unwrap().used = true;
-        // Old access tokens of this family are retired on rotation.
+        if let Some(r) = g.p.refresh.get_mut(&h) {
+            r.used = true;
+        }
+        // Old access tokens of this family are retired on rotation, and only
+        // the newest used refresh tokens are kept for reuse detection, so an
+        // hourly refresh does not grow state.json for 30 days.
         let fam = rec.family.clone();
         g.p.access.retain(|_, a| a.family != fam);
+        let mut used: Vec<(u64, String)> =
+            g.p.refresh
+                .iter()
+                .filter(|(_, r)| r.family == fam && r.used)
+                .map(|(k, r)| (r.expires_at, k.clone()))
+                .collect();
+        if used.len() > KEEP_USED_REFRESH {
+            used.sort_unstable();
+            for (_, k) in &used[..used.len() - KEEP_USED_REFRESH] {
+                g.p.refresh.remove(k);
+            }
+        }
         let resp = self.mint(&mut g, client_id, &rec.family, &rec.scope);
         self.save(&mut g);
         Ok(resp)
@@ -540,5 +575,18 @@ mod tests {
         s.approve_cimd("https://a.example/m", "http://localhost:2/cb")
             .unwrap();
         assert!(s.client(id).is_none());
+    }
+
+    #[test]
+    fn token_state_stays_bounded() {
+        let s = Store::open(None, 3600, 3600, 5).unwrap();
+        let (cid, mut t) = flow(&s);
+        for _ in 0..50 {
+            t = s.refresh(&t.refresh_token, &cid).unwrap();
+        }
+        let n = lock(&s.inner).p.refresh.len();
+        assert!(n <= KEEP_USED_REFRESH + 1, "{n} refresh records kept");
+        // The newest token still works after the trimming.
+        assert!(s.validate_access(&t.access_token).is_some());
     }
 }

@@ -36,6 +36,8 @@ const MAX_CMDS: usize = 20;
 /// Without an MCP session id, activity this close to the last activity joins
 /// the same session.
 const IDLE_GAP_SECS: u64 = 30 * 60;
+/// Reads refresh a session's `updated` time at most this often.
+const READ_TOUCH_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
@@ -315,6 +317,12 @@ impl MemoryStore {
             None if starts => Self::create(&mut book, sid, now),
             None => return,
         };
+        // A read only keeps the session alive; writing the book (an fsync)
+        // for every read would churn the disk, so reads are recorded at most
+        // once a minute and the call count is a lower bound.
+        if !starts && now.saturating_sub(book.sessions[idx].updated) < READ_TOUCH_SECS {
+            return;
+        }
         let s = &mut book.sessions[idx];
         s.updated = now;
         s.tool_calls = s.tool_calls.saturating_add(1);

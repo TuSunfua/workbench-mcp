@@ -38,6 +38,9 @@ pub struct SearchArgs {
     files_only: bool,
 }
 
+/// Stop a search after reading this much file content.
+const MAX_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+
 pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
     if a.pattern.is_empty() {
         return Err(ToolError::msg("pattern is empty"));
@@ -72,6 +75,11 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
     let mut matches = 0usize;
     let mut files = 0usize;
     let mut truncated = false;
+    // A search never runs unbounded: a time budget and a cap on bytes read.
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(app.cfg.limits.walk_budget_secs);
+    let mut scanned: u64 = 0;
+    let mut budget_hit = false;
 
     let walker = WalkBuilder::new(&r.abs)
         .hidden(!a.hidden)
@@ -90,9 +98,14 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
                 continue;
             }
         }
+        if scanned > MAX_SCAN_BYTES || std::time::Instant::now() > deadline {
+            budget_hit = true;
+            break;
+        }
         let Some(text) = super::fs::read_text_for_search(&app.guard, p, max_file) else {
             continue;
         };
+        scanned += text.len() as u64;
         if !re.is_match(&text) {
             continue;
         }
@@ -151,12 +164,19 @@ pub fn search(app: &AppState, a: SearchArgs) -> ToolResult {
             last_printed = Some(end.max(last_printed.unwrap_or(0)));
         }
     }
+    let budget_note = "search budget reached (time or bytes read); narrow path/glob";
     if matches == 0 {
-        return Ok("no matches".into());
+        return Ok(if budget_hit {
+            format!("no matches so far; {budget_note}")
+        } else {
+            "no matches".into()
+        });
     }
     let mut footer = format!("[{matches} match(es) in {files} file(s)");
     if truncated {
         footer.push_str("; stopped early, narrow path/glob or raise max_results");
+    } else if budget_hit {
+        let _ = write!(footer, "; {budget_note}");
     }
     footer.push_str("]\n");
     out.push_str(&footer);

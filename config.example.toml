@@ -34,6 +34,13 @@ max_command_timeout_secs = 900
 max_concurrent_commands = 4
 capture_bytes = 8388608        # per stream, kept in memory for read_output
 output_store_entries = 32
+output_store_bytes = 67108864  # total for stored outputs (64 MiB)
+max_concurrent_tools = 8       # file tools at once; more wait
+max_inflight_requests = 32     # HTTP requests at once; more get 503
+walk_budget_secs = 20          # time budget for one search / list_dir walk
+command_nice = 10              # commands run at lower CPU priority (0-19)
+command_max_memory_mb = 0      # RLIMIT_AS per command process (0 = off)
+command_max_file_mb = 4096     # RLIMIT_FSIZE: largest file a command may write
 
 [deny]
 # The built-in list (.env*, .git/, .ssh/, keys, *.pem, *.tfstate, credentials…)

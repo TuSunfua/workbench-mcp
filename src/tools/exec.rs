@@ -25,28 +25,44 @@ pub struct Captured {
     pub stderr: String,
 }
 
+impl Captured {
+    fn bytes(&self) -> usize {
+        self.stdout.len() + self.stderr.len()
+    }
+}
+
+/// Recent full command outputs for `read_output`, bounded by count and by
+/// total bytes (oldest dropped first).
 pub struct OutputStore {
     inner: Mutex<(u64, VecDeque<Captured>)>,
     cap: usize,
+    max_bytes: usize,
 }
 
 impl OutputStore {
-    pub fn new(cap: usize) -> Self {
+    pub fn new(cap: usize, max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new((0, VecDeque::new())),
             cap: cap.max(1),
+            max_bytes,
         }
     }
 
-    fn put(&self, stdout: String, stderr: String) -> u64 {
+    fn reserve(&self) -> u64 {
         let mut g = crate::util::lock(&self.inner);
         g.0 += 1;
-        let id = g.0;
+        g.0
+    }
+
+    fn put(&self, id: u64, stdout: String, stderr: String) {
+        let mut g = crate::util::lock(&self.inner);
         g.1.push_back(Captured { id, stdout, stderr });
-        while g.1.len() > self.cap {
-            g.1.pop_front();
+        let mut total: usize = g.1.iter().map(Captured::bytes).sum();
+        while g.1.len() > self.cap || (total > self.max_bytes && g.1.len() > 1) {
+            if let Some(old) = g.1.pop_front() {
+                total -= old.bytes();
+            }
         }
-        id
     }
 
     /// A slice of a stored stream: (text, actual start offset, total bytes).
@@ -63,6 +79,88 @@ impl OutputStore {
         let start = ceil_boundary(s, offset.min(s.len()));
         let end = floor_boundary(s, start.saturating_add(limit).min(s.len()));
         Some((s[start..end].to_string(), start, s.len()))
+    }
+}
+
+/// Process groups of commands that are still running.
+#[derive(Default)]
+pub struct ProcRegistry(Mutex<std::collections::HashSet<i32>>);
+
+impl ProcRegistry {
+    /// SIGKILL every running command's process group. Returns how many.
+    pub fn kill_all(&self) -> usize {
+        let groups: Vec<i32> = crate::util::lock(&self.0).drain().collect();
+        for &g in &groups {
+            kill_group(g);
+        }
+        groups.len()
+    }
+}
+
+fn kill_group(pgid: i32) {
+    // SAFETY: plain syscall on a process group this server created.
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+/// Owns a command's process group: killing it (explicitly, or on drop when
+/// the request is cancelled or times out at the HTTP layer) ends the child
+/// and every grandchild. Declared after the `Child`, so it drops first,
+/// while the leader is not yet reaped and the group id cannot be reused.
+struct GroupGuard<'a> {
+    pgid: Option<i32>,
+    reg: &'a ProcRegistry,
+}
+
+impl<'a> GroupGuard<'a> {
+    fn new(pid: Option<u32>, reg: &'a ProcRegistry) -> Self {
+        let pgid = pid.and_then(|p| i32::try_from(p).ok());
+        if let Some(g) = pgid {
+            crate::util::lock(&reg.0).insert(g);
+        }
+        Self { pgid, reg }
+    }
+
+    fn kill(&mut self) {
+        if let Some(g) = self.pgid.take() {
+            if crate::util::lock(&self.reg.0).remove(&g) {
+                kill_group(g);
+            }
+        }
+    }
+}
+
+impl Drop for GroupGuard<'_> {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Resource limits applied in the child before `exec`.
+fn child_limits(lim: &crate::config::Limits) -> impl FnMut() -> std::io::Result<()> {
+    let nice = lim.command_nice;
+    let mem = lim.command_max_memory_mb.saturating_mul(1024 * 1024);
+    let fsize = lim.command_max_file_mb.saturating_mul(1024 * 1024);
+    move || {
+        let set = |res, v: u64| {
+            let r = libc::rlimit {
+                rlim_cur: v,
+                rlim_max: v,
+            };
+            // SAFETY: setrlimit is async-signal-safe; fine between fork and exec.
+            unsafe { libc::setrlimit(res, &r) };
+        };
+        set(libc::RLIMIT_CORE, 0); // no core dumps of build memory
+        if mem > 0 {
+            set(libc::RLIMIT_AS, mem);
+        }
+        if fsize > 0 {
+            set(libc::RLIMIT_FSIZE, fsize);
+        }
+        // SAFETY: as above.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+        Ok(())
     }
 }
 
@@ -161,12 +259,16 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
+    // SAFETY: the closure only makes async-signal-safe syscalls.
+    unsafe {
+        cmd.pre_exec(child_limits(lim));
+    }
 
     let started = Instant::now();
     let mut child = cmd
         .spawn()
         .map_err(|e| ToolError::msg(format!("spawn failed: {e}")))?;
-    let pid = child.id();
+    let mut group = GroupGuard::new(child.id(), &app.procs);
     let cap = lim.capture_bytes;
     let out_task = tokio::spawn(read_capped(child.stdout.take().unwrap(), cap));
     let err_task = tokio::spawn(read_capped(child.stderr.take().unwrap(), cap));
@@ -174,20 +276,12 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
     // The child leads its own process group: killing the group also ends
     // grandchildren (a forked server, a stray watcher), on timeout and after a
     // normal exit alike, so nothing the agent started outlives its command.
-    let kill_group = || {
-        if let Some(pgid) = pid.and_then(|p| i32::try_from(p).ok()) {
-            // SAFETY: plain syscall on a process group id this call created.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-    };
     let status =
         if let Ok(s) = tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await {
-            kill_group();
+            group.kill();
             Some(s.map_err(ToolError::io)?)
         } else {
-            kill_group();
+            group.kill();
             let _ = child.kill().await;
             None
         };
@@ -205,8 +299,13 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
         .unwrap_or_default();
     let elapsed = started.elapsed().as_secs_f64();
 
-    let stdout = String::from_utf8_lossy(&out).into_owned();
-    let stderr = String::from_utf8_lossy(&err).into_owned();
+    // Valid UTF-8 (the usual case) is reused as is, without a second copy.
+    let text = |b: Vec<u8>| {
+        String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    };
+    let capped = out_total > out.len() || err_total > err.len();
+    let stdout = text(out);
+    let stderr = text(err);
     let status_txt = match &status {
         Some(s) => match s.code() {
             Some(c) => format!("exit {c}"),
@@ -219,7 +318,7 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
         a.program,
         shell_quote(&a.args)
     );
-    if out_total > out.len() || err_total > err.len() {
+    if capped {
         let _ = writeln!(
             header,
             "[capture capped at {} per stream; {} stdout / {} stderr bytes produced]",
@@ -231,11 +330,9 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
 
     let budget = lim.max_output_chars.saturating_sub(header.len() + 200);
     let need_store = stdout.len() + stderr.len() > budget;
-    let id = if need_store {
-        Some(app.outputs.put(stdout.clone(), stderr.clone()))
-    } else {
-        None
-    };
+    // Reserve an id now; the full text is moved into the store once the
+    // views are built, instead of being copied.
+    let id = need_store.then(|| app.outputs.reserve());
     let (out_budget, err_budget) = if stderr.is_empty() {
         (budget, 0)
     } else if stdout.is_empty() {
@@ -256,6 +353,9 @@ pub async fn run_command(app: &AppState, a: RunArgs) -> ToolResult {
     }
     if stdout.is_empty() && stderr.is_empty() {
         text.push_str("(no output)\n");
+    }
+    if let Some(id) = id {
+        app.outputs.put(id, stdout, stderr);
     }
     let ok = status.is_some_and(|s| s.success());
     if ok {
@@ -335,6 +435,22 @@ pub fn read_output(app: &AppState, a: ReadOutputArgs) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_store_is_bounded_by_bytes() {
+        let st = OutputStore::new(10, 1000);
+        let a = st.reserve();
+        st.put(a, "x".repeat(600), String::new());
+        let b = st.reserve();
+        st.put(b, "y".repeat(600), String::new());
+        assert!(st.get(a, false, 0, 10).is_none(), "oldest dropped");
+        assert!(st.get(b, false, 0, 10).is_some());
+        // A single entry above the cap is still kept, alone.
+        let c = st.reserve();
+        st.put(c, "z".repeat(5000), String::new());
+        assert!(st.get(b, false, 0, 10).is_none());
+        assert_eq!(st.get(c, false, 0, 10).unwrap().2, 5000);
+    }
 
     #[test]
     fn view_truncates() {
