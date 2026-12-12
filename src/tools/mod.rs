@@ -1,5 +1,7 @@
+pub mod context;
 pub mod exec;
 pub mod fs;
+pub mod patch;
 pub mod search;
 
 use serde::de::DeserializeOwned;
@@ -52,6 +54,16 @@ const DEFS: &[Def] = &[
         destructive: false,
         desc: "Workspace roots, mode, path syntax and allowed commands. Call once first.",
         schema: || json!({"type":"object","properties":{}}),
+    },
+    Def {
+        name: "agent_context",
+        write: false,
+        destructive: false,
+        desc: "The owner's instruction files for your agent (CLAUDE.md, AGENTS.md, GEMINI.md, rules, skills, memory). Call once at the start and follow them. Profile is auto-detected; pass agent to override, path to scope to a subdirectory, file to load a listed item.",
+        schema: || json!({"type":"object","properties":{
+            "agent":{"type":"string","description":"claude, codex, gemini, cursor, copilot, windsurf, generic, or a configured profile"},
+            "path":{"type":"string","description":"workspace dir/file you will work in; default '.'"},
+            "file":{"type":"string","description":"load one file from the on-demand list"}}}),
     },
     Def {
         name: "list_dir",
@@ -115,6 +127,25 @@ const DEFS: &[Def] = &[
                 "replace_all":{"type":"boolean"}}}}}}),
     },
     Def {
+        name: "apply_patch",
+        write: true,
+        destructive: true,
+        desc: "Apply a unified diff (git diff format, many files) atomically: every hunk must match its context or nothing is written. Best for multi-file changes made and tested in your own sandbox. Optional expect_sha256 {path: sha256 prefix from read_file/hash_files} refuses files changed since you read them. Supports new and deleted files, not renames or binaries.",
+        schema: || json!({"type":"object","required":["patch"],"properties":{
+            "patch":{"type":"string","description":"unified diff; paths relative to dir (a/ b/ prefixes are stripped)"},
+            "dir":{"type":"string","description":"base dir for patch paths, default '.' (first root) or '@name'"},
+            "expect_sha256":{"type":"object","additionalProperties":{"type":"string"}},
+            "dry_run":{"type":"boolean","description":"check only, write nothing"}}}),
+    },
+    Def {
+        name: "hash_files",
+        write: false,
+        destructive: false,
+        desc: "sha256 (12 hex) and size of files, to check a copy you edit elsewhere matches the owner's before apply_patch.",
+        schema: || json!({"type":"object","required":["paths"],"properties":{
+            "paths":{"type":"array","items":{"type":"string"},"maxItems":500}}}),
+    },
+    Def {
         name: "write_file",
         write: true,
         destructive: true,
@@ -151,6 +182,7 @@ const DEFS: &[Def] = &[
 fn available(def: &Def, app: &AppState) -> bool {
     match def.name {
         "run_command" | "read_output" => app.policy.summary_programs(app.cfg.server.mode) != "none",
+        "agent_context" => app.cfg.context.enabled,
         _ => !def.write || app.cfg.server.mode == Mode::ReadWrite,
     }
 }
@@ -206,7 +238,12 @@ pub fn server_info(app: &AppState) -> String {
 
 /// Dispatch a tool call. Returns (text, is_error). Filesystem tools run on the
 /// blocking pool so a big search never stalls the async runtime.
-pub async fn call(app: &crate::server::App, name: &str, args: Value) -> (String, bool) {
+pub async fn call(
+    app: &crate::server::App,
+    name: &str,
+    args: Value,
+    client_id: &str,
+) -> (String, bool) {
     let args = if args.is_null() { json!({}) } else { args };
     let Some(def) = DEFS.iter().find(|d| d.name == name) else {
         return (format!("unknown tool '{name}'"), true);
@@ -226,7 +263,8 @@ pub async fn call(app: &crate::server::App, name: &str, args: Value) -> (String,
         _ => {
             let app2 = app.clone();
             let name2 = name.to_string();
-            tokio::task::spawn_blocking(move || sync_call(&app2, &name2, args))
+            let cid = client_id.to_string();
+            tokio::task::spawn_blocking(move || sync_call(&app2, &name2, args, &cid))
                 .await
                 .unwrap_or_else(|_| Err(ToolError::msg("internal error")))
         }
@@ -245,8 +283,11 @@ pub async fn call(app: &crate::server::App, name: &str, args: Value) -> (String,
     (text, is_err)
 }
 
-fn sync_call(app: &AppState, name: &str, args: Value) -> ToolResult {
+fn sync_call(app: &AppState, name: &str, args: Value, client_id: &str) -> ToolResult {
     match name {
+        "agent_context" => parse(args).and_then(|a| context::agent_context(app, a, client_id)),
+        "apply_patch" => parse(args).and_then(|a| patch::apply_patch(app, a)),
+        "hash_files" => parse(args).and_then(|a| patch::hash_files(app, a)),
         "list_dir" => parse(args).and_then(|a| fs::list_dir(app, a)),
         "read_file" => parse(args).and_then(|a| fs::read_file(app, a)),
         "search" => parse(args).and_then(|a| search::search(app, a)),

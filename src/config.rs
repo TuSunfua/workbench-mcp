@@ -32,6 +32,8 @@ pub struct Config {
     pub commands: Vec<CommandRule>,
     #[serde(default)]
     pub oauth: OAuthConfig,
+    #[serde(default)]
+    pub context: ContextConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -150,6 +152,16 @@ pub fn default_deny_patterns() -> Vec<String> {
         "**/secrets.yaml",
         "**/secrets.yml",
         "**/*.sqlite-wal",
+        // Agent state: tokens, MCP server credentials, transcripts.
+        "**/.claude.json",
+        "**/.claude.json.*",
+        "**/.claude/.credentials.json",
+        "**/.claude/settings.local.json",
+        "**/.claude/**/*.jsonl",
+        "**/.codex/auth.json",
+        "**/.codex/**/*.jsonl",
+        "**/.gemini/oauth_creds.json",
+        "**/.gemini/google_accounts.json",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -186,10 +198,14 @@ pub struct CommandRule {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct OAuthConfig {
-    /// Exact redirect URIs a dynamically registered client may use.
+    /// Exact redirect URIs for hosted agents (web apps). Only these and, if
+    /// enabled, loopback URIs can receive an authorization code, so only the
+    /// apps you list here can ever finish connecting.
     pub allowed_redirect_uris: Vec<String>,
-    /// Also allow `http://localhost:<any>/callback` and `http://127.0.0.1:<any>/callback`
-    /// (Claude Code). Off by default: any local process can claim a loopback port.
+    /// Allow `http://localhost:<any port>/...` and `http://127.0.0.1:<any>/...`
+    /// redirects, used by CLI/IDE agents (Claude Code, Codex, Gemini CLI,
+    /// Cursor, VS Code). Any program on that computer can claim such a port,
+    /// so the consent page warns before you approve one.
     pub allow_loopback_redirects: bool,
     pub access_token_ttl_secs: u64,
     pub refresh_token_ttl_secs: u64,
@@ -203,7 +219,7 @@ impl Default for OAuthConfig {
     fn default() -> Self {
         Self {
             allowed_redirect_uris: vec!["https://claude.ai/api/mcp/auth_callback".into()],
-            allow_loopback_redirects: false,
+            allow_loopback_redirects: true,
             access_token_ttl_secs: 3600,
             refresh_token_ttl_secs: 30 * 24 * 3600,
             max_clients: 20,
@@ -211,6 +227,205 @@ impl Default for OAuthConfig {
             max_login_failures: 5,
         }
     }
+}
+
+/// Read-only access to the owner's agent instruction files (CLAUDE.md,
+/// AGENTS.md, GEMINI.md, Cursor/Copilot rules, skills, memory...) through the
+/// `agent_context` tool. Each agent has a profile saying which files it reads.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ContextConfig {
+    pub enabled: bool,
+    /// Bigger files are listed but not returned.
+    pub max_file_bytes: u64,
+    /// Profile used when the connected agent matches no profile.
+    pub default_profile: String,
+    /// Your profiles. A built-in profile with the same name is replaced;
+    /// the other built-ins (claude, codex, gemini, cursor, copilot, windsurf,
+    /// generic) stay available.
+    pub profiles: BTreeMap<String, ContextProfile>,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_file_bytes: 64 * 1024,
+            default_profile: "generic".into(),
+            profiles: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextProfile {
+    /// The agent's per-user directory, e.g. `~/.claude` or `~/.codex`.
+    #[serde(default)]
+    pub home_dir: Option<PathBuf>,
+    /// Globs relative to `home_dir`.
+    #[serde(default)]
+    pub user_files: Vec<String>,
+    /// Globs relative to the workspace root. Globs without `*` are also looked
+    /// up in every directory from the root down to the path you work in.
+    #[serde(default)]
+    pub project_files: Vec<String>,
+    /// Claude Code auto-memory: `<home_dir>/projects/<encoded root>/memory/*.md`.
+    #[serde(default)]
+    pub claude_auto_memory: bool,
+    /// Case-insensitive words matched against the connecting OAuth client's
+    /// name, client id and redirect host to pick this profile automatically.
+    #[serde(default)]
+    pub match_clients: Vec<String>,
+}
+
+fn strs(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+pub fn builtin_profiles() -> BTreeMap<String, ContextProfile> {
+    let p = |home: Option<&str>, user: &[&str], project: &[&str], mem: bool, m: &[&str]| {
+        ContextProfile {
+            home_dir: home.map(PathBuf::from),
+            user_files: strs(user),
+            project_files: strs(project),
+            claude_auto_memory: mem,
+            match_clients: strs(m),
+        }
+    };
+    let mut out = BTreeMap::new();
+    out.insert(
+        "claude".into(),
+        p(
+            Some("~/.claude"),
+            &[
+                "CLAUDE.md",
+                "rules/**/*.md",
+                "agents/*.md",
+                "commands/**/*.md",
+                "skills/*/SKILL.md",
+                "output-styles/*.md",
+            ],
+            &[
+                "CLAUDE.md",
+                "CLAUDE.local.md",
+                ".claude/CLAUDE.md",
+                ".claude/rules/**/*.md",
+                ".claude/agents/*.md",
+                ".claude/commands/**/*.md",
+                ".claude/skills/*/SKILL.md",
+            ],
+            true,
+            &["claude", "anthropic"],
+        ),
+    );
+    out.insert(
+        "codex".into(),
+        p(
+            Some("~/.codex"),
+            &["AGENTS.md", "AGENTS.override.md", "prompts/*.md"],
+            &["AGENTS.override.md", "AGENTS.md"],
+            false,
+            &["codex", "openai", "chatgpt"],
+        ),
+    );
+    out.insert(
+        "gemini".into(),
+        p(
+            Some("~/.gemini"),
+            &["GEMINI.md", "commands/**/*.md"],
+            &["GEMINI.md", "AGENTS.md"],
+            false,
+            &["gemini", "google"],
+        ),
+    );
+    out.insert(
+        "cursor".into(),
+        p(
+            None,
+            &[],
+            &[
+                ".cursor/rules/**/*.mdc",
+                ".cursor/rules/**/*.md",
+                ".cursorrules",
+                "AGENTS.md",
+            ],
+            false,
+            &["cursor"],
+        ),
+    );
+    out.insert(
+        "copilot".into(),
+        p(
+            None,
+            &[],
+            &[
+                ".github/copilot-instructions.md",
+                ".github/instructions/**/*.instructions.md",
+                ".github/prompts/*.prompt.md",
+                "AGENTS.md",
+            ],
+            false,
+            &["copilot", "visual studio code", "vscode", "vs code"],
+        ),
+    );
+    out.insert(
+        "windsurf".into(),
+        p(
+            None,
+            &[],
+            &[".windsurf/rules/**/*.md", ".windsurfrules", "AGENTS.md"],
+            false,
+            &["windsurf", "codeium"],
+        ),
+    );
+    out.insert("generic".into(), p(None, &[], &["AGENTS.md"], false, &[]));
+    out
+}
+
+impl ContextConfig {
+    pub fn profile(&self, name: &str) -> Option<ContextProfile> {
+        self.profiles
+            .get(name)
+            .cloned()
+            .or_else(|| builtin_profiles().remove(name))
+    }
+
+    /// All profile names, yours first-class with the built-ins.
+    pub fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = builtin_profiles().into_keys().collect();
+        for k in self.profiles.keys() {
+            if !v.contains(k) {
+                v.push(k.clone());
+            }
+        }
+        v.sort();
+        v
+    }
+
+    /// Pick a profile from what the OAuth client told us about itself.
+    pub fn detect(&self, hints: &[String]) -> String {
+        let hints: Vec<String> = hints.iter().map(|h| h.to_lowercase()).collect();
+        for name in self.names() {
+            if let Some(p) = self.profile(&name) {
+                if p.match_clients
+                    .iter()
+                    .any(|m| hints.iter().any(|h| h.contains(&m.to_lowercase())))
+                {
+                    return name;
+                }
+            }
+        }
+        self.default_profile.clone()
+    }
+}
+
+/// Context files must be text instruction files, never config or state:
+/// `.md`, `.mdc`, or a known rules file name.
+pub fn context_name_ok(name: &str) -> bool {
+    name.ends_with(".md")
+        || name.ends_with(".mdc")
+        || matches!(name, ".cursorrules" | ".windsurfrules" | ".clinerules")
 }
 
 fn default_bind() -> SocketAddr {
@@ -298,6 +513,36 @@ impl Config {
         }
         if self.limits.max_output_chars < 1000 {
             bail!("limits.max_output_chars must be >= 1000");
+        }
+        for u in &self.oauth.allowed_redirect_uris {
+            let p = url::Url::parse(u).with_context(|| format!("oauth redirect {u}"))?;
+            if p.scheme() != "https" || p.fragment().is_some() {
+                bail!("oauth.allowed_redirect_uris must be https without a fragment (got {u})");
+            }
+        }
+        if !self.context.names().contains(&self.context.default_profile) {
+            bail!(
+                "context.default_profile '{}' is not a profile",
+                self.context.default_profile
+            );
+        }
+        for (name, p) in &self.context.profiles {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            {
+                bail!("context profile names use a-z, 0-9, '-', '_' (got {name})");
+            }
+            for g in p.user_files.iter().chain(&p.project_files) {
+                let last = g.rsplit('/').next().unwrap_or(g);
+                if g.starts_with('/') || g.split('/').any(|c| c == "..") || !context_name_ok(last) {
+                    bail!(
+                        "context.profiles.{name}: globs must be relative and name .md/.mdc or \
+                         .cursorrules-style files only (got {g})"
+                    );
+                }
+            }
         }
         for c in &self.commands {
             if c.program.is_empty() || c.program.contains('/') {

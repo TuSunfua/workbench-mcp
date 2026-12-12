@@ -208,6 +208,6 @@ fn init(
         println!("Keep it private. Run `init --force` to rotate.");
     }
     println!("\nNext: `workbench-mcp check`, then `workbench-mcp serve`.");
-    println!("Claude connector URL: {}", cfg.resource_url());
+    println!("Connector URL: {}", cfg.resource_url());
     Ok(())
 }

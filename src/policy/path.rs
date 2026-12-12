@@ -304,6 +304,7 @@ mod tests {
             deny: DenyConfig::default(),
             commands: vec![],
             oauth: OAuthConfig::default(),
+            context: Default::default(),
         };
         PathGuard::new(&cfg, None).unwrap()
     }

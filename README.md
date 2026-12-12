@@ -1,6 +1,8 @@
 # workbench-mcp
 
-MCP server viết bằng Rust, chạy trên máy của bạn, để Claude (claude.ai / Claude Duet, qua **custom connector**) đọc, tìm, sửa code và chạy lệnh dev trong các thư mục bạn cho phép. Đưa ra Internet bằng **Cloudflare Tunnel**, không mở port nào trên máy.
+MCP server viết bằng Rust, chạy trên máy của bạn, để AI agent (Claude qua claude.ai / Claude Duet / Claude Code, hoặc agent khác hỗ trợ MCP + OAuth như Codex, Gemini CLI, Cursor, VS Code Copilot) đọc, tìm, sửa code và chạy lệnh dev trong các thư mục bạn cho phép. Đưa ra Internet bằng **Cloudflare Tunnel**, không mở port nào trên máy.
+
+> **Chỉ hỗ trợ Linux** (x86_64 và ARM64). Code dùng process group, `O_NOFOLLOW` và systemd; build trên macOS/Windows sẽ dừng với lỗi rõ ràng. Docker trên máy khác vẫn chạy được vì container là Linux.
 
 ```
 Claude (claude.ai) ──HTTPS──> Cloudflare ──tunnel──> cloudflared ──> 127.0.0.1:8787 workbench-mcp ──> ~/code
@@ -8,24 +10,60 @@ Claude (claude.ai) ──HTTPS──> Cloudflare ──tunnel──> cloudflared
 
 - **Bảo mật**: OAuth 2.1 tự chứa (DCR + PKCE S256, refresh token xoay vòng), bạn duyệt mỗi kết nối bằng mật khẩu + mã TOTP trên trang của chính server. Không có khoá nào đi qua chat.
 - **An toàn**: mọi thao tác file bị khoá trong các workspace root, chặn `..` và symlink thoát ra ngoài, ẩn `.env`/khoá/`.git`; lệnh chạy không qua shell, theo allowlist, môi trường sạch, có timeout và kill cả process group; chế độ read-only mặc định; kill switch; audit log.
-- **Tiết kiệm token**: đọc theo khoảng dòng, search gom theo file, tree gọn, sửa bằng thay chuỗi (không gửi lại cả file), output lệnh dài chỉ trả đầu + đuôi và có `read_output` để xem tiếp; mọi kết quả có trần `max_output_chars`.
+- **Tiết kiệm token**: đọc theo khoảng dòng, search gom theo file, tree gọn, sửa bằng thay chuỗi hoặc **một unified diff cho nhiều file** (không gửi lại cả file), output lệnh dài chỉ trả đầu + đuôi và có `read_output` để xem tiếp; file kiến thức agent chỉ gửi nguyên văn phần memory/rules, còn skills/agents/commands chỉ liệt kê một dòng; mọi kết quả có trần `max_output_chars`.
+- **Hiểu cách bạn làm việc**: `agent_context` nạp CLAUDE.md / AGENTS.md / GEMINI.md / rules / skills / memory của đúng agent đang kết nối, chỉ đọc, đã che chuỗi giống secret.
 - **Hiệu năng**: Rust + tokio + axum, binary ~5 MB, stateless (không giữ session MCP), tool file chạy trên blocking pool, walker dùng crate `ignore` của ripgrep (tôn trọng `.gitignore`).
 
 ## Tool cho Claude
 
 | Tool | Việc làm | Có ở read_only |
 |---|---|---|
+| `agent_context` | file kiến thức của agent đang kết nối (xem bên dưới) | ✓ |
 | `server_info` | roots, mode, lệnh được phép | ✓ |
 | `list_dir` | cây thư mục gọn, có `depth`, `max_entries` | ✓ |
-| `read_file` | đọc khoảng dòng `offset`/`limit`, dạng `N\|text` | ✓ |
+| `read_file` | đọc khoảng dòng `offset`/`limit`, dạng `N\|text`; header có `sha256=` của file | ✓ |
+| `hash_files` | sha256 (12 hex) + kích thước nhiều file, để so bản sao trên cloud | ✓ |
 | `search` | regex/literal, `glob`, `context`, `files_only` | ✓ |
 | `find_files` | tìm path theo glob | ✓ |
 | `run_command` | chạy chương trình trong allowlist (lệnh `read_only = true` ở chế độ read_only) | ✓ (giới hạn) |
 | `read_output` | xem tiếp output dài của lệnh trước | ✓ |
 | `edit_file` | nhiều thay thế chuỗi chính xác, atomic, all-or-nothing | ✗ |
+| `apply_patch` | áp unified diff nhiều file (tạo/sửa/xoá), all-or-nothing, `expect_sha256`, `dry_run` | ✗ |
 | `write_file` | tạo file; không ghi đè nếu không có `overwrite=true` | ✗ |
 
 Đường dẫn tương đối tính từ root đầu tiên; root khác dùng `@tên/đường/dẫn`.
+
+### File kiến thức của agent (`agent_context`)
+
+Mỗi agent đọc file hướng dẫn ở chỗ khác nhau, nên server có **profile** cho từng agent:
+
+| Profile | File ở home | File trong project |
+|---|---|---|
+| `claude` | `~/.claude/CLAUDE.md`, `rules/`, `agents/`, `commands/`, `skills/*/SKILL.md`, `output-styles/`, auto-memory `projects/<project>/memory/*.md` | `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `.claude/` rules, agents, commands, skills |
+| `codex` | `~/.codex/AGENTS.md`, `AGENTS.override.md`, `prompts/*.md` | `AGENTS.override.md`, `AGENTS.md` |
+| `gemini` | `~/.gemini/GEMINI.md`, `commands/` | `GEMINI.md`, `AGENTS.md` |
+| `cursor` | – | `.cursor/rules/**/*.mdc`, `.cursorrules`, `AGENTS.md` |
+| `copilot` | – | `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `.github/prompts/*.prompt.md`, `AGENTS.md` |
+| `windsurf` | – | `.windsurf/rules/`, `.windsurfrules`, `AGENTS.md` |
+| `generic` | – | `AGENTS.md` (dùng khi không nhận ra agent) |
+
+- Profile được **tự chọn** theo app đang kết nối (tên client OAuth, `clientInfo.name` lúc `initialize`, host redirect: claude.ai → `claude`), agent có thể truyền `agent="codex"` để đổi.
+- File không có `*` (như `CLAUDE.md`) được tìm ở mọi thư mục từ root xuống `path` agent đang làm; truyền `path="services/api"` để lấy cả `services/api/CLAUDE.md`.
+- Memory và rules trả nguyên văn; skills/agents/commands và file được `@import` chỉ liệt kê kèm mô tả một dòng, agent gọi `file="..."` khi cần.
+- Thêm agent khác hoặc sửa profile trong `[context.profiles.<tên>]` (xem `config.example.toml`).
+
+**Không bao giờ đọc được**: chỉ file `.md`/`.mdc`/`.cursorrules`-kiểu khớp glob của profile mới được trả về, nên `~/.claude/.credentials.json`, `settings.json` (có thể chứa env/secret và hook), `~/.claude.json`, `history`, transcript `*.jsonl`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json` đều nằm ngoài. File trong workspace vẫn qua deny list. Nội dung trả về được che các chuỗi giống secret (`sk-ant-…`, `ghp_…`, `AKIA…`, private key, `password: …`) — đây là lớp phòng thêm, đừng để secret trong file hướng dẫn.
+
+### Sửa trên cloud rồi ghi một lần (`apply_patch`)
+
+Cách tối ưu khi agent có máy riêng (Claude Duet/claude.ai có sandbox, Claude Code cloud…):
+
+1. Agent hỏi `git rev-parse HEAD` và `git diff HEAD` (lệnh read-only) để biết trạng thái máy bạn.
+2. Nếu repo có trên GitHub/GitLab mà agent truy cập được: clone về sandbox, checkout đúng commit đó, áp `git diff HEAD` để khớp thay đổi chưa commit. Nếu không: đọc các file cần sửa bằng `read_file` (header có `sha256`).
+3. Sửa, build, chạy test **trong sandbox** — không đụng máy bạn.
+4. Gửi **một** `git diff` qua `apply_patch` (có thể `dry_run` trước, kèm `expect_sha256` từ bước 2).
+
+Vì sao: chỉ phần thay đổi đi qua kết nối (rẻ token hơn nhiều so với ghi lại cả file), lỗi build/test xảy ra ở sandbox chứ không ở máy bạn, và dòng context của diff là phép kiểm xung đột tự nhiên: nếu bạn vừa sửa đúng chỗ đó, hunk không khớp và **không file nào bị ghi**. Mọi file được kiểm tra trước, ghi atomic từng file; nếu ghi hỏng giữa chừng thì các file đã ghi được khôi phục. Không hỗ trợ rename (gửi xoá + thêm) và file nhị phân. Sửa nhỏ một file thì `edit_file` vẫn gọn hơn.
 
 ## Cài đặt
 
@@ -93,14 +131,18 @@ docker compose up -d
 ```
 Trong dashboard tunnel, đặt public hostname `mcp.your-domain.com` → `http://127.0.0.1:8787` (cloudflared dùng chung network namespace với server). Image chỉ có `git`; muốn Claude chạy `cargo`/`npm` trong container thì tự thêm toolchain vào Dockerfile.
 
-## Thêm vào Claude làm custom connector
+## Thêm làm connector
 
 1. claude.ai → **Settings → Connectors** (trong Claude Duet: **Settings → Plugins**) → **Add custom connector**.
 2. URL: `https://mcp.your-domain.com/mcp`. Để trống OAuth Client ID/Secret (server hỗ trợ Dynamic Client Registration).
 3. Bấm **Connect** → trình duyệt mở trang "Connect to workbench-mcp" của server bạn → nhập mật khẩu chủ + mã TOTP → **Approve**.
 4. Bật connector trong cuộc trò chuyện. Gợi ý cho Claude: "gọi `server_info` trước".
 
-Muốn dùng với **Claude Code** (redirect loopback): đặt `allow_loopback_redirects = true` trong `[oauth]` rồi `claude mcp add --transport http workbench https://mcp.your-domain.com/mcp`.
+**Claude Code**: `claude mcp add --transport http workbench https://mcp.your-domain.com/mcp`, rồi `/mcp` để đăng nhập (Claude Code dùng Client ID Metadata Document và redirect `http://localhost:<port>/callback`, server hỗ trợ cả hai).
+
+**Agent khác** (Codex, Gemini CLI, Cursor, VS Code…): thêm server MCP HTTP với URL trên theo hướng dẫn của agent đó. Agent chạy trên máy bạn dùng redirect loopback nên chạy ngay (`allow_loopback_redirects = true` mặc định). Agent dạng web có callback riêng thì thêm đúng URL callback đó vào `[oauth] allowed_redirect_uris`.
+
+**Ai được kết nối**: chỉ redirect URI nằm trong `allowed_redirect_uris` (mặc định `https://claude.ai/api/mcp/auth_callback`) hoặc loopback (nếu bật) mới nhận được mã OAuth, nên web app lạ không thể lấy token kể cả khi lừa bạn mở trang duyệt. Muốn chỉ cho claude.ai/Claude Duet: đặt `allow_loopback_redirects = false`. Lưu ý trung thực: tên/ID client do app tự khai, không chứng minh được nó là ai; lớp bảo vệ thật là redirect URI + mật khẩu + TOTP của bạn ở mỗi lần kết nối. Với loopback, bất kỳ chương trình nào trên máy đang chạy agent đều có thể nghe cổng localhost, nên trang duyệt sẽ cảnh báo — chỉ bấm Approve khi chính bạn vừa khởi động kết nối.
 
 ## Vận hành
 
@@ -116,8 +158,8 @@ Hoặc thủ công: `touch ~/.local/share/workbench-mcp/DISABLED` / `REVOKE`.
 
 **Xác thực (OAuth 2.1, theo yêu cầu connector của Claude)**
 - `401` + `WWW-Authenticate: Bearer resource_metadata=…` → RFC 9728 protected resource metadata → RFC 8414 AS metadata.
-- DCR (RFC 7591) chỉ nhận `redirect_uris` nằm trong allowlist (mặc định duy nhất `https://claude.ai/api/mcp/auth_callback`); tối đa 20 client, giới hạn 20 lần đăng ký/giờ. Đăng ký client không cho quyền gì: mỗi kết nối vẫn phải được bạn duyệt.
-- Trang duyệt: tham số được giữ phía server (pending id), hiển thị tên client (đã escape) và host redirect, cảnh báo nếu không phải claude.ai. Mật khẩu kiểm bằng Argon2id, TOTP RFC 6238 ±1 bước, **mỗi mã chỉ dùng một lần**. Sai 5 lần/15 phút thì khoá form.
+- DCR (RFC 7591) và Client ID Metadata Document (client_id là URL https, như Claude Code) đều chỉ nhận redirect nằm trong allowlist hoặc loopback (`http://localhost|127.0.0.1:<cổng bất kỳ>`, khớp cùng path); tối đa 20 client, giới hạn 20 lần đăng ký/giờ. Server không tải metadata document về (không cần mạng ra ngoài); redirect mới là thứ quyết định mã đi đâu. Đổi allowlist sau này thì client cũ không refresh được nữa. Đăng ký client không cho quyền gì: mỗi kết nối vẫn phải được bạn duyệt.
+- Trang duyệt: tham số được giữ phía server (pending id), hiển thị tên client (đã escape, ghi rõ là tự khai) và host redirect, cảnh báo khi là app local (loopback). Mật khẩu kiểm bằng Argon2id, TOTP RFC 6238 ±1 bước, **mỗi mã chỉ dùng một lần**. Sai 5 lần/15 phút thì khoá form.
 - Code dùng một lần, sống 60 s, buộc PKCE S256, khớp `client_id` + `redirect_uri`, kiểm `resource` (RFC 8707), trả `iss` (RFC 9207).
 - Access token 1 giờ, refresh token 30 ngày, **xoay vòng mỗi lần refresh**; dùng lại refresh token cũ ⇒ thu hồi cả "family". Token ngẫu nhiên 256-bit, chỉ lưu hash.
 - Header: `Cache-Control: no-store`, CSP `default-src 'none'`, `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`. Kiểm Host và Origin.
@@ -125,6 +167,7 @@ Hoặc thủ công: `touch ~/.local/share/workbench-mcp/DISABLED` / `REVOKE`.
 **Truy cập file**
 - Mọi path được chuẩn hoá `..` rồi `canonicalize` (giải symlink) và phải nằm trong root; file chưa tồn tại thì canonicalize thư mục cha gần nhất.
 - Deny list (không phân biệt hoa thường) áp dụng cả cho path yêu cầu lẫn path thật sau khi giải symlink: `.env*`, `.git/`, `.ssh/`, `.aws/`, `.kube/`, `.docker/config.json`, `.netrc`, `.npmrc`, `*.pem`, `*.key`, `id_*`, `*.tfstate`, `credentials*`… Thêm của bạn ở `[deny] extra`.
+- Deny list mặc định cũng chặn state của agent nếu workspace chứa home: `.claude.json`, `.claude/.credentials.json`, `.claude/settings.local.json`, `*.jsonl` trong `.claude/` và `.codex/`, `.codex/auth.json`, `.gemini/oauth_creds.json`.
 - Data dir và file config của server luôn bị chặn. Walker không đi theo symlink.
 - Ghi file atomic (file tạm + rename, `O_NOFOLLOW`), giữ quyền file cũ.
 
@@ -150,6 +193,8 @@ Không chống được — hãy tự cân nhắc:
 - git hooks (`.git/hooks/*`) chạy khi `git commit` ở repo của bạn; config git của bạn (`core.fsmonitor`, textconv…) vẫn có hiệu lực.
 - Deny list chỉ áp dụng cho tool file và đối số lệnh; một chương trình trong allowlist (vd. `cat`, nếu bạn thêm) có thể đọc file theo cách riêng của nó. Đừng thêm chương trình đọc/ghi file tuỳ ý (`cat`, `cp`, `sh`, `python`, `node`, `find -exec`…) trừ khi chấp nhận rủi ro.
 - Kiểm tra đối số dạng path là heuristic.
+- `agent_context` gửi nội dung file hướng dẫn của bạn cho agent; việc che secret dựa trên mẫu, không bắt được mọi thứ.
+- Agent cũng có thể đọc mọi file `.md` trong workspace qua `read_file`; profile chỉ quyết định cái gì được gửi sẵn.
 - Race symlink (TOCTOU) đòi hỏi kẻ tấn công đã có quyền ghi vào workspace trên máy bạn.
 - Khoá đăng nhập là toàn cục (server một người dùng): kẻ lạ spam mật khẩu sai có thể khoá trang duyệt 15 phút (không vào được). Restart server để mở khoá; WAF/Access ở trên giảm nguy cơ này.
 - Ai có mật khẩu + điện thoại TOTP của bạn đều duyệt được kết nối.
@@ -157,7 +202,7 @@ Không chống được — hãy tự cân nhắc:
 ## Phát triển
 
 ```bash
-cargo test                       # 23 unit test + 3 e2e (OAuth đầy đủ + tool + kill switch)
+cargo test                       # 33 unit test + 6 e2e (OAuth, CIMD, agent_context, apply_patch, kill switch)
 cargo clippy --all-targets -- -D warnings
 RUST_LOG=workbench_mcp=debug workbench-mcp serve
 ```

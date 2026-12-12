@@ -644,3 +644,250 @@ async fn command_timeout_and_paging() {
     .await;
     assert!(!err && page.starts_with("[bytes 0-100 of"), "{page}");
 }
+
+#[tokio::test]
+async fn agent_context_profiles() {
+    let t2 = tempfile::tempdir().unwrap();
+    let home = t2.path().join("dotclaude");
+    let e = setup_with(&format!(
+        "[context.profiles.claude]\nhome_dir = \"{}\"\nuser_files = [\"CLAUDE.md\", \"skills/*/SKILL.md\"]\n\
+         project_files = [\"CLAUDE.md\"]\nclaude_auto_memory = true\nmatch_clients = [\"claude\"]\n",
+        home.display()
+    ));
+    let ws = std::fs::canonicalize(&e.ws).unwrap();
+    let w = |p: &Path, s: &str| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    };
+    w(
+        &home.join("CLAUDE.md"),
+        "Always use tabs.\nkey sk-ant-api03-abcdefghijklmnopqrstuvwx\n",
+    );
+    w(&home.join(".credentials.json"), "{\"SECRETCRED\":1}");
+    w(
+        &home.join("settings.json"),
+        "{\"env\":{\"X\":\"SECRETSET\"}}",
+    );
+    w(
+        &home.join("skills/rust/SKILL.md"),
+        "---\nname: rust\ndescription: Rust helper\n---\nSKILLBODY\n",
+    );
+    let enc = workbench_mcp::tools::context::encode_project(&ws);
+    w(
+        &home.join(format!("projects/{enc}/memory/MEMORY.md")),
+        "MEMNOTE\n",
+    );
+    w(
+        &home.join(format!("projects/{enc}/abc.jsonl")),
+        "TRANSCRIPT\n",
+    );
+    w(&ws.join("CLAUDE.md"), "ROOTRULE see @docs/extra.md\n");
+    w(&ws.join("docs/extra.md"), "EXTRA\n");
+    w(&ws.join("AGENTS.md"), "AGENTSRULE\n");
+    w(&ws.join("sub/CLAUDE.md"), "SUBRULE\n");
+
+    let (_, access, _) = connect(&e, 0).await;
+    let (t, err) = tool(&e.app, &access, "agent_context", json!({"path":"sub"})).await;
+    assert!(!err, "{t}");
+    assert!(t.contains("profile 'claude' (detected"), "{t}");
+    for want in [
+        "Always use tabs",
+        "[redacted]",
+        "MEMNOTE",
+        "ROOTRULE",
+        "SUBRULE",
+        "Rust helper",
+        "docs/extra.md",
+    ] {
+        assert!(t.contains(want), "missing {want}: {t}");
+    }
+    for bad in [
+        "sk-ant-api03",
+        "SECRETCRED",
+        "SECRETSET",
+        "SKILLBODY",
+        "TRANSCRIPT",
+        "AGENTSRULE",
+    ] {
+        assert!(!t.contains(bad), "leaked {bad}: {t}");
+    }
+    let skill = home.join("skills/rust/SKILL.md");
+    let (t, err) = tool(&e.app, &access, "agent_context", json!({"file": skill})).await;
+    assert!(!err && t.contains("SKILLBODY"), "{t}");
+    for f in [
+        home.join(".credentials.json"),
+        home.join("settings.json"),
+        home.join("skills/../.credentials.json"),
+        home.join(format!("projects/{enc}/abc.jsonl")),
+    ] {
+        let (t, err) = tool(&e.app, &access, "agent_context", json!({"file": f})).await;
+        assert!(err, "{f:?} should be refused: {t}");
+    }
+    let (t, err) = tool(&e.app, &access, "agent_context", json!({"agent":"codex"})).await;
+    assert!(
+        !err && t.contains("AGENTSRULE") && !t.contains("ROOTRULE"),
+        "{t}"
+    );
+    let (_, err) = tool(&e.app, &access, "agent_context", json!({"agent":"nope"})).await;
+    assert!(err);
+}
+
+#[tokio::test]
+async fn apply_patch_flow() {
+    let e = setup();
+    let (_, access, _) = connect(&e, 0).await;
+    let (t, _) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
+    let sha = t.split("sha256=").nth(1).unwrap()[..12].to_string();
+
+    let patch = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n\
+@@ -1,3 +1,3 @@\n pub fn hello() -> &'static str {\n-    \"hello\"\n+    \"xin chao\"\n }\n\
+diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1,2 @@\n+// new\n+pub fn n() {}\n";
+    let (t, err) = tool(
+        &e.app,
+        &access,
+        "apply_patch",
+        json!({"patch": patch, "dry_run": true}),
+    )
+    .await;
+    assert!(!err && t.contains("would apply 2"), "{t}");
+    assert!(std::fs::read_to_string(e.ws.join("src/lib.rs"))
+        .unwrap()
+        .contains("\"hello\""));
+
+    // Stale hash: refused, nothing written.
+    let (t, err) = tool(
+        &e.app,
+        &access,
+        "apply_patch",
+        json!({"patch": patch, "expect_sha256": {"src/lib.rs": "deadbeefdead"}}),
+    )
+    .await;
+    assert!(err && t.contains("changed since"), "{t}");
+    assert!(!e.ws.join("src/new.rs").exists());
+
+    let (t, err) = tool(
+        &e.app,
+        &access,
+        "apply_patch",
+        json!({"patch": patch, "expect_sha256": {"src/lib.rs": sha}}),
+    )
+    .await;
+    assert!(
+        !err && t.contains("M src/lib.rs +1 -1") && t.contains("A src/new.rs +2 -0"),
+        "{t}"
+    );
+    assert!(std::fs::read_to_string(e.ws.join("src/lib.rs"))
+        .unwrap()
+        .contains("xin chao"));
+    assert_eq!(
+        std::fs::read_to_string(e.ws.join("src/new.rs")).unwrap(),
+        "// new\npub fn n() {}\n"
+    );
+
+    // Second file conflicts: the first is not written either.
+    let bad = "--- a/src/new.rs\n+++ b/src/new.rs\n@@ -1 +1 @@\n-// new\n+// changed\n\
+--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2 +2 @@\n-    \"hello\"\n+    \"bye\"\n";
+    let (t, err) = tool(&e.app, &access, "apply_patch", json!({"patch": bad})).await;
+    assert!(err && t.contains("does not match"), "{t}");
+    assert!(std::fs::read_to_string(e.ws.join("src/new.rs"))
+        .unwrap()
+        .starts_with("// new"));
+
+    // Secrets stay out of reach.
+    let env = "--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-SECRET=topsecret\n+SECRET=x\n";
+    let (_, err) = tool(&e.app, &access, "apply_patch", json!({"patch": env})).await;
+    assert!(err);
+
+    // Delete.
+    let del = "--- a/src/new.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-// new\n-pub fn n() {}\n";
+    let (t, err) = tool(&e.app, &access, "apply_patch", json!({"patch": del})).await;
+    assert!(!err && t.contains("D src/new.rs"), "{t}");
+    assert!(!e.ws.join("src/new.rs").exists());
+
+    let (t, _) = tool(
+        &e.app,
+        &access,
+        "hash_files",
+        json!({"paths":["src/lib.rs", ".env", "nope"]}),
+    )
+    .await;
+    assert!(
+        t.contains("src/lib.rs") && t.contains("denied") && t.contains("nope"),
+        "{t}"
+    );
+}
+
+async fn authorize_page(e: &Env, client_id: &str, redirect: &str) -> (StatusCode, String) {
+    let q = form(&[
+        ("response_type", "code"),
+        ("client_id", client_id),
+        ("redirect_uri", redirect),
+        ("code_challenge", &sha256_b64("x".repeat(43).as_str())),
+        ("code_challenge_method", "S256"),
+        ("state", "s"),
+    ]);
+    let (s, _, html) = send(
+        &e.app,
+        req("GET", &format!("/authorize?{q}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    (s, html)
+}
+
+async fn register(e: &Env, redirect: &str) -> StatusCode {
+    send(
+        &e.app,
+        req("POST", "/register")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"redirect_uris":[redirect]}).to_string()))
+            .unwrap(),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn redirect_allowlist_and_cimd() {
+    let e = setup();
+    let (_, _, meta) = send(
+        &e.app,
+        req("GET", "/.well-known/oauth-authorization-server")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(meta.contains("\"client_id_metadata_document_supported\":true"));
+    // Loopback (CLI/IDE agents) is allowed by default; foreign web apps are not.
+    assert_eq!(
+        register(&e, "http://127.0.0.1:5555/callback").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        register(&e, "https://evil.example/cb").await,
+        StatusCode::BAD_REQUEST
+    );
+    // CIMD client ids (Claude Code's) work with a loopback redirect.
+    let (s, html) = authorize_page(
+        &e,
+        "https://claude.ai/oauth/claude-code-client-metadata",
+        "http://localhost:4321/callback",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        html.contains("local app") && html.contains("localhost:4321"),
+        "{html}"
+    );
+    let (_, html) =
+        authorize_page(&e, "https://evil.example/cimd", "https://evil.example/cb").await;
+    assert!(html.contains("not allowed"), "{html}");
+
+    let e = setup_with("[oauth]\nallow_loopback_redirects = false\n");
+    assert_eq!(
+        register(&e, "http://127.0.0.1:5555/callback").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(register(&e, REDIRECT).await, StatusCode::CREATED);
+}

@@ -34,6 +34,8 @@ pub struct AppState {
     pub token_rate: Window,
     pub outputs: OutputStore,
     pub cmd_sem: Semaphore,
+    /// MCP `clientInfo.name` per OAuth client, for picking a context profile.
+    pub client_info: std::sync::Mutex<std::collections::HashMap<String, String>>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     disable_file: PathBuf,
@@ -110,6 +112,7 @@ impl AppState {
             token_rate: Window::new(120, Duration::from_secs(60)),
             outputs: OutputStore::new(lim.output_store_entries),
             cmd_sem: Semaphore::new(lim.max_concurrent_commands.max(1)),
+            client_info: Default::default(),
             allowed_hosts,
             allowed_origins,
             disable_file: disable_file(&dd),

@@ -1,6 +1,11 @@
 //! workbench-mcp: a secure, token-efficient remote MCP server that lets Claude
 //! work on code on your own machine, behind Cloudflare Tunnel.
 
+#[cfg(not(target_os = "linux"))]
+compile_error!(
+    "workbench-mcp currently supports Linux only (process groups, O_NOFOLLOW, systemd)."
+);
+
 pub mod audit;
 pub mod config;
 pub mod mcp;

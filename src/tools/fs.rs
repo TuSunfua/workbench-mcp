@@ -163,12 +163,22 @@ pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
             offset
         ));
     }
+    // Short content hash so an edit made elsewhere can be checked with
+    // apply_patch(expect_sha256=...) before it is written back.
+    let hash = if meta.len() <= lim.max_file_bytes {
+        std::fs::read(&r.abs)
+            .map(|d| format!(" sha256={}", super::patch::sha12(&d)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "{} lines {}-{} of {}\n",
+        "{} lines {}-{} of {}{}\n",
         r.display(&app.guard),
         offset,
         last_shown,
-        total
+        total,
+        hash
     );
     out.push_str(&body);
     if more {
@@ -368,7 +378,7 @@ pub fn write_file(app: &AppState, a: WriteArgs) -> ToolResult {
     ))
 }
 
-fn write_atomic(
+pub(crate) fn write_atomic(
     path: &Path,
     data: &[u8],
     meta: Option<&std::fs::Metadata>,

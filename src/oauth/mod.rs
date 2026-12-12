@@ -60,6 +60,7 @@ pub async fn as_metadata(State(app): State<App>) -> Json<Value> {
         "token_endpoint_auth_methods_supported": ["none"],
         "scopes_supported": ["mcp", "offline_access"],
         "authorization_response_iss_parameter_supported": true,
+        "client_id_metadata_document_supported": true,
     }))
 }
 
@@ -72,41 +73,75 @@ fn oauth_error(status: StatusCode, error: &str, desc: &str) -> Response {
         .into_response()
 }
 
-fn redirect_allowed(app: &App, uri: &str) -> bool {
-    if app.cfg.oauth.allowed_redirect_uris.iter().any(|u| u == uri) {
-        return true;
-    }
-    app.cfg.oauth.allow_loopback_redirects && is_loopback_callback(uri)
-}
+/// claude.ai, Claude Desktop, Claude mobile, Claude Duet and Cowork all use this.
+pub const CLAUDE_AI_CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
 
-fn is_loopback_callback(uri: &str) -> bool {
+/// `http://localhost|127.0.0.1|[::1]:<port>/<path>` with no query or credentials:
+/// the RFC 8252 redirect used by CLI/IDE agents.
+fn is_loopback(uri: &str) -> bool {
     match url::Url::parse(uri) {
         Ok(u) => {
             u.scheme() == "http"
-                && matches!(u.host_str(), Some("localhost") | Some("127.0.0.1"))
-                && u.path() == "/callback"
+                && matches!(
+                    u.host_str(),
+                    Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+                )
                 && u.query().is_none()
                 && u.fragment().is_none()
                 && u.username().is_empty()
+                && u.password().is_none()
         }
         Err(_) => false,
     }
 }
 
-/// Exact match, or (when loopback is enabled) same loopback host+path with any port.
+/// May a client use this redirect URI at all?
+fn redirect_allowed(app: &App, uri: &str) -> bool {
+    app.cfg.oauth.allowed_redirect_uris.iter().any(|u| u == uri)
+        || (app.cfg.oauth.allow_loopback_redirects && is_loopback(uri))
+}
+
+/// The redirect used at /authorize must be allowed now and be one the client
+/// declared. Loopback URIs match with any port (RFC 8252 §7.3).
 fn redirect_matches(app: &App, registered: &[String], given: &str) -> bool {
+    if !redirect_allowed(app, given) {
+        return false;
+    }
     if registered.iter().any(|r| r == given) {
         return true;
     }
-    if app.cfg.oauth.allow_loopback_redirects && is_loopback_callback(given) {
+    if is_loopback(given) {
         let g = url::Url::parse(given).unwrap();
         return registered.iter().any(|r| {
-            url::Url::parse(r)
-                .map(|r| is_loopback_callback(r.as_str()) && r.host_str() == g.host_str())
-                .unwrap_or(false)
+            is_loopback(r)
+                && url::Url::parse(r)
+                    .map(|r| r.host_str() == g.host_str() && r.path() == g.path())
+                    .unwrap_or(false)
         });
     }
     false
+}
+
+fn client_still_allowed(app: &App, c: &store::Client) -> bool {
+    if c.client_id.starts_with("https://") {
+        return true; // CIMD: the redirect was checked at /authorize
+    }
+    c.redirect_uris.iter().any(|u| redirect_allowed(app, u))
+}
+
+/// Client ID Metadata Document clients (the `client_id` is an https URL, e.g.
+/// Claude Code's). We never fetch the document: what protects the code is the
+/// redirect URI, which must be in the allowlist (or loopback, if enabled).
+fn cimd_client(app: &App, client_id: &str, redirect_uri: &str) -> Result<(), &'static str> {
+    let u = url::Url::parse(client_id).map_err(|_| "client_id is not a valid URL")?;
+    if u.scheme() != "https" || u.host_str().is_none() || u.fragment().is_some() {
+        return Err("client_id URL must be https");
+    }
+    if redirect_allowed(app, redirect_uri) {
+        Ok(())
+    } else {
+        Err("this app's redirect URI is not allowed by the server (oauth.allowed_redirect_uris)")
+    }
 }
 
 pub async fn register(State(app): State<App>, body: Bytes) -> Response {
@@ -240,12 +275,30 @@ pub async fn authorize_get(
 ) -> Response {
     let client_id = q.get("client_id").cloned().unwrap_or_default();
     let redirect_uri = q.get("redirect_uri").cloned().unwrap_or_default();
-    let Some(client) = app.store.client(&client_id) else {
-        return error_page("Unknown client. Remove and re-add the connector in Claude.");
+    let client = if client_id.starts_with("https://") {
+        if let Err(e) = cimd_client(&app, &client_id, &redirect_uri) {
+            app.audit.log(
+                "authorize_refused",
+                json!({ "client_id": client_id, "redirect_uri": redirect_uri, "reason": e }),
+            );
+            return error_page(e);
+        }
+        app.store.upsert_cimd(&client_id)
+    } else {
+        let Some(client) = app.store.client(&client_id) else {
+            return error_page("Unknown client. Remove and re-add the connector in Claude.");
+        };
+        if !redirect_matches(&app, &client.redirect_uris, &redirect_uri) {
+            app.audit.log(
+                "authorize_refused",
+                json!({ "client_id": client_id, "redirect_uri": redirect_uri }),
+            );
+            return error_page(
+                "redirect_uri is not allowed for this client (see oauth.allowed_redirect_uris).",
+            );
+        }
+        client
     };
-    if !redirect_matches(&app, &client.redirect_uris, &redirect_uri) {
-        return error_page("redirect_uri does not match the registered client.");
-    }
     let state = q.get("state").cloned();
     let st = state.clone().unwrap_or_default();
     let fail = |e: &str, d: &str| {
@@ -278,16 +331,30 @@ pub async fn authorize_get(
 }
 
 fn consent(app: &App, id: &str, p: &Pending, name: Option<&str>, err: Option<&str>) -> Response {
-    let host = url::Url::parse(&p.redirect_uri)
-        .ok()
-        .and_then(|u| u.host_str().map(String::from))
-        .unwrap_or_default();
+    let loopback = is_loopback(&p.redirect_uri);
+    let host = if p.redirect_uri == CLAUDE_AI_CALLBACK {
+        "claude.ai (Claude web, Desktop, mobile, Claude Duet)".to_string()
+    } else {
+        url::Url::parse(&p.redirect_uri)
+            .ok()
+            .map(|u| match u.port() {
+                Some(port) => format!("{}:{port}", u.host_str().unwrap_or("")),
+                None => u.host_str().unwrap_or("").to_string(),
+            })
+            .unwrap_or_default()
+    };
+    // The client's name and id are self-asserted; the redirect host is what counts.
+    let app_label = match name {
+        Some(n) => format!("{n} (name given by the app itself)"),
+        None if p.client_id.starts_with("https://") => p.client_id.clone(),
+        None => "An unnamed app".to_string(),
+    };
     let mut body = String::new();
     body.push_str(&format!(
         "<p><b>{}</b> wants access to this machine.</p>\
          <ul><li>After approval you will be sent to: <b>{}</b></li>\
          <li>Access: {} mode, workspaces: {}</li></ul>",
-        html_escape(name.unwrap_or("An unnamed client")),
+        html_escape(&app_label),
         html_escape(&host),
         match app.cfg.server.mode {
             crate::config::Mode::ReadOnly => "read-only",
@@ -302,8 +369,8 @@ fn consent(app: &App, id: &str, p: &Pending, name: Option<&str>, err: Option<&st
                 .join(", ")
         ),
     ));
-    if host != "claude.ai" {
-        body.push_str("<p class=err>Warning: this is not claude.ai. Only approve if you started this connection yourself.</p>");
+    if loopback {
+        body.push_str("<p class=err>This is a local app (CLI/IDE agent). Only approve if you just started the connection yourself on that computer: any program there can listen on a localhost port.</p>");
     }
     if let Some(e) = err {
         body.push_str(&format!("<p class=err>{}</p>", html_escape(e)));
@@ -424,8 +491,16 @@ pub async fn token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> R
             }
         }
     }
-    if app.store.client(&client_id).is_none() {
+    let Some(client) = app.store.client(&client_id) else {
         return oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "unknown client");
+    };
+    if !client_still_allowed(&app, &client) {
+        // e.g. claude_code was removed from oauth.allowed_clients after it connected.
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "this Claude app is no longer allowed by the server",
+        );
     }
     if !resource_ok(&app, f.get("resource")) {
         return oauth_error(

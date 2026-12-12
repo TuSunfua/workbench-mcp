@@ -15,9 +15,14 @@ use crate::server::App;
 
 pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Tools act on the owner's own machine, confined to workspace roots. \
-Call server_info once. Search or find before reading; read line ranges, not whole large files; \
-change files with edit_file (exact replacements). Commands run without a shell from an allowlist.";
+const INSTRUCTIONS: &str =
+    "Tools act on the owner's own Linux machine, confined to workspace roots. \
+Start with agent_context (the owner's CLAUDE.md/AGENTS.md/rules for your agent; follow them) and \
+server_info. Search or find before reading; read line ranges, not whole large files. \
+To change code: for anything beyond a small edit, work in your own sandbox if you have one \
+(clone the repo at the commit `git rev-parse HEAD` shows, apply `git diff HEAD` to match local \
+changes, edit and test there), then send one unified diff with apply_patch. Use edit_file for \
+small single-file edits. Commands run without a shell from an allowlist.";
 
 fn unauthorized(app: &App, error: Option<&str>) -> Response {
     let mut r = (
@@ -116,9 +121,19 @@ async fn process(app: &App, msg: Value, client_id: &str) -> Option<Value> {
             } else {
                 VERSIONS[0]
             };
+            let info = params
+                .pointer("/clientInfo/name")
+                .and_then(|v| v.as_str())
+                .map(|n| n.chars().take(80).collect::<String>());
+            if let Some(n) = &info {
+                let mut m = app.client_info.lock().unwrap();
+                if m.len() < 1000 {
+                    m.insert(client_id.to_string(), n.clone());
+                }
+            }
             app.audit.log(
                 "initialize",
-                json!({"client_id": client_id, "version": ver}),
+                json!({"client_id": client_id, "version": ver, "client_info": info}),
             );
             Ok(json!({
                 "protocolVersion": ver,
@@ -144,7 +159,7 @@ async fn process(app: &App, msg: Value, client_id: &str) -> Option<Value> {
             } else {
                 let summary = summarize(&args);
                 let t = Instant::now();
-                let (text, is_error) = crate::tools::call(app, &name, args).await;
+                let (text, is_error) = crate::tools::call(app, &name, args, client_id).await;
                 app.audit.log(
                     "tool",
                     json!({

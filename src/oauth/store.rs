@@ -174,6 +174,32 @@ impl Store {
         Ok(client)
     }
 
+    /// Record a Client ID Metadata Document client (its id is an https URL) so
+    /// the code/refresh exchange can find it. The caller has already checked
+    /// that its redirect URI belongs to an allowed Claude app.
+    pub fn upsert_cimd(&self, client_id: &str) -> Client {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(c) = g.p.clients.get(client_id) {
+            return c.clone();
+        }
+        let host = if client_id == "https://claude.ai/oauth/claude-code-client-metadata" {
+            Some("Claude Code".to_string())
+        } else {
+            url::Url::parse(client_id)
+                .ok()
+                .and_then(|u| u.host_str().map(String::from))
+        };
+        let client = Client {
+            client_id: client_id.to_string(),
+            client_name: host,
+            redirect_uris: vec![],
+            created_at: now_secs(),
+        };
+        g.p.clients.insert(client.client_id.clone(), client.clone());
+        self.save(&mut g);
+        client
+    }
+
     pub fn client(&self, client_id: &str) -> Option<Client> {
         self.inner.lock().unwrap().p.clients.get(client_id).cloned()
     }

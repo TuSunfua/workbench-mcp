@@ -41,13 +41,43 @@ output_store_entries = 32
 extra = ["**/secrets/**", "**/*.sqlite"]
 
 [oauth]
+# Only these redirect URIs can receive an authorization code, so only these
+# apps can ever finish connecting (and only after you approve with password+TOTP).
+# Hosted agents: add their exact callback here.
 allowed_redirect_uris = ["https://claude.ai/api/mcp/auth_callback"]
-allow_loopback_redirects = false   # true to also allow Claude Code (http://localhost:*/callback)
+# CLI/IDE agents (Claude Code, Codex, Gemini CLI, Cursor, VS Code) use
+# http://localhost:<port>/... on your own computer. false = hosted agents only.
+allow_loopback_redirects = true
 access_token_ttl_secs = 3600
 refresh_token_ttl_secs = 2592000   # 30 days
 max_clients = 20
 registrations_per_hour = 20
 max_login_failures = 5             # per 15 minutes, then the consent form locks
+
+[context]
+# Read-only access to agent instruction files via the agent_context tool.
+# The profile is picked from the connecting app (Claude -> claude, Codex ->
+# codex, ...) or passed as agent="...". Only .md/.mdc/.cursorrules-style files
+# matching the globs are returned and secret-looking strings are redacted;
+# credentials, settings, history and transcripts are never readable.
+enabled = true
+max_file_bytes = 65536
+default_profile = "generic"   # AGENTS.md only
+
+# Built-ins: claude, codex, gemini, cursor, copilot, windsurf, generic.
+# Redefine one to change it, or add your own:
+# [context.profiles.claude]
+# home_dir = "~/.claude"
+# user_files = ["CLAUDE.md", "rules/**/*.md", "agents/*.md", "commands/**/*.md", "skills/*/SKILL.md", "output-styles/*.md"]
+# project_files = ["CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", ".claude/rules/**/*.md", ".claude/agents/*.md", ".claude/commands/**/*.md", ".claude/skills/*/SKILL.md"]
+# claude_auto_memory = true
+# match_clients = ["claude", "anthropic"]
+#
+# [context.profiles.myagent]
+# home_dir = "~/.myagent"
+# user_files = ["instructions.md"]
+# project_files = ["AGENTS.md", ".myagent/rules/*.md"]
+# match_clients = ["myagent"]
 
 # ---- Command allowlist -------------------------------------------------
 # No shell is ever used. The child gets a clean environment (PATH, HOME, LANG
