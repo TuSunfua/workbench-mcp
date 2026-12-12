@@ -390,7 +390,8 @@ mod tests {
         };
         let c: Config = toml::from_str(&base("bind='0.0.0.0:8787'")).unwrap();
         assert!(c.validate().is_err());
-        let c: Config = toml::from_str(&base("").replace("https://x.example", "http://x.example")).unwrap();
+        let c: Config =
+            toml::from_str(&base("").replace("https://x.example", "http://x.example")).unwrap();
         assert!(c.validate().is_err());
         let c: Config = toml::from_str(&base("").replace("path='/tmp'", "path='/'")).unwrap();
         assert!(c.validate().is_err());
