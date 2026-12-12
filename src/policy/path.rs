@@ -147,6 +147,35 @@ impl PathGuard {
         Ok(Resolved { abs, root, rel })
     }
 
+    /// Like `resolve`, but the last component is not followed: a symlink is
+    /// returned as itself, so moving or deleting it never touches its target.
+    /// A root itself is refused.
+    pub fn resolve_entry(&self, input: &str, intent: Intent) -> Result<Resolved, PathError> {
+        let t = input.trim().trim_end_matches('/');
+        let (parent, name) = match t.rsplit_once('/') {
+            Some(("", n)) => ("/", n),
+            Some((p, n)) => (p, n),
+            None if t.starts_with('@') => return Err(PathError::Invalid),
+            None => (".", t),
+        };
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(PathError::Invalid);
+        }
+        let p = self.resolve(parent, intent)?;
+        let abs = p.abs.join(name);
+        let (root, rel) = self.locate(&abs).ok_or(PathError::Outside)?;
+        if rel.as_os_str().is_empty() {
+            return Err(PathError::Invalid);
+        }
+        if self.is_denied_rel(&rel) || self.is_protected(&abs) {
+            return Err(PathError::Denied);
+        }
+        if intent == Intent::Existing && std::fs::symlink_metadata(&abs).is_err() {
+            return Err(PathError::NotFound);
+        }
+        Ok(Resolved { abs, root, rel })
+    }
+
     /// Which root contains `p` (longest match) and the relative remainder.
     fn locate(&self, p: &Path) -> Option<(usize, PathBuf)> {
         let mut best: Option<(usize, usize)> = None;

@@ -1,5 +1,6 @@
 pub mod context;
 pub mod exec;
+pub mod fileop;
 pub mod fs;
 pub mod outline;
 pub mod patch;
@@ -162,7 +163,7 @@ const DEFS: &[Def] = &[
         name: "apply_patch",
         write: true,
         destructive: true,
-        desc: "Apply a unified diff (git diff, many files) atomically: every hunk must match or nothing is written. New and deleted files OK; no renames or binaries.",
+        desc: "Apply a unified diff (git diff, many files) atomically: every hunk must match or nothing is written. Adds, deletes and renames ('rename from'/'rename to' lines, as git diff -M writes) OK; no binaries.",
         schema: || json!({"type":"object","required":["patch"],"properties":{
             "patch":{"type":"string"},
             "dir":{"type":"string","description":"base dir, default first root or '@name'"},
@@ -186,6 +187,18 @@ const DEFS: &[Def] = &[
             "path":{"type":"string"},
             "content":{"type":"string"},
             "overwrite":{"type":"boolean"}}}),
+    },
+    Def {
+        name: "file_op",
+        write: true,
+        destructive: true,
+        desc: "Move (rename), copy, delete or mkdir a file or dir. Replaces nothing unless overwrite (files only); deleting a non-empty dir needs recursive. Trees holding protected files are refused.",
+        schema: || json!({"type":"object","required":["action","path"],"properties":{
+            "action":{"type":"string","enum":["move","copy","delete","mkdir"]},
+            "path":{"type":"string"},
+            "to":{"type":"string","description":"target for move/copy"},
+            "overwrite":{"type":"boolean"},
+            "recursive":{"type":"boolean"}}}),
     },
     Def {
         name: "run_command",
@@ -375,16 +388,17 @@ pub async fn call(
 /// Files a successful write tool changes (apply_patch is read from its output).
 fn touched_paths(name: &str, args: &Value) -> Vec<String> {
     match name {
-        "edit_file" | "write_file" => args
-            .get("path")
-            .and_then(|p| p.as_str())
-            .map(|p| vec![p.to_string()])
-            .unwrap_or_default(),
+        "edit_file" | "write_file" | "file_op" => ["path", "to"]
+            .iter()
+            .filter_map(|k| args.get(*k).and_then(|p| p.as_str()))
+            .map(String::from)
+            .collect(),
         _ => vec![],
     }
 }
 
-/// apply_patch reports "M path +a -b sha256=..." per file; dry runs report nothing applied.
+/// apply_patch reports "M path +a -b sha256=..." per file ("R old -> new ..."
+/// for a rename); dry runs report nothing applied.
 fn patched_paths(out: &str) -> Vec<String> {
     if !out.starts_with("applied") {
         return vec![];
@@ -393,9 +407,10 @@ fn patched_paths(out: &str) -> Vec<String> {
         .skip(1)
         .filter_map(|l| {
             let (op, rest) = l.split_once(' ')?;
-            if !matches!(op, "M" | "A" | "D") {
+            if !matches!(op, "M" | "A" | "D" | "R") {
                 return None;
             }
+            let rest = rest.rsplit_once(" -> ").map_or(rest, |(_, to)| to);
             let path = rest.split(" +").next()?.split(" sha256=").next()?;
             Some(path.trim().to_string())
         })
@@ -452,6 +467,7 @@ fn sync_call(
         "find_files" => parse(args).and_then(|a| fs::find_files(app, a)),
         "edit_file" => parse(args).and_then(|a| fs::edit_file(app, a)),
         "write_file" => parse(args).and_then(|a| fs::write_file(app, a)),
+        "file_op" => parse(args).and_then(|a| fileop::file_op(app, a)),
         "read_output" => parse(args).and_then(|a| exec::read_output(app, a)),
         _ => Err(ToolError::msg("unknown tool")),
     }

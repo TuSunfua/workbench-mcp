@@ -477,6 +477,76 @@ pub(crate) fn write_atomic(
     res.map_err(ToolError::io)
 }
 
+/// Create the parent directories of `abs` and check they stayed inside the
+/// roots (a racing symlink would show up here).
+pub(crate) fn make_parent(guard: &PathGuard, abs: &Path) -> Result<(), ToolError> {
+    if let Some(parent) = abs.parent() {
+        std::fs::create_dir_all(parent).map_err(ToolError::io)?;
+        let canon = std::fs::canonicalize(parent).map_err(ToolError::io)?;
+        if !guard.allowed_abs(&canon.join(abs.file_name().unwrap_or_default())) {
+            return Err(ToolError::msg("path is outside the workspace roots"));
+        }
+    }
+    Ok(())
+}
+
+/// Write a new file that must not exist: written to a temp file, then
+/// hard-linked into place, which fails instead of replacing a file that
+/// appeared meanwhile.
+pub(crate) fn create_new(
+    guard: &PathGuard,
+    abs: &Path,
+    data: &[u8],
+    meta: Option<&std::fs::Metadata>,
+) -> Result<(), ToolError> {
+    make_parent(guard, abs)?;
+    let dir = abs.parent().ok_or_else(|| ToolError::msg("bad path"))?;
+    let tmp = dir.join(format!(".wbnew{}", crate::util::random_token(6)));
+    write_atomic(&tmp, data, meta)?;
+    let res = std::fs::hard_link(&tmp, abs);
+    let _ = std::fs::remove_file(&tmp);
+    res.map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => ToolError::msg("target appeared meanwhile"),
+        _ => ToolError::io(e),
+    })
+}
+
+/// rename(2) that fails with `AlreadyExists` instead of replacing `to`
+/// (renameat2 RENAME_NOREPLACE; for files, a link-then-unlink fallback on
+/// filesystems without it).
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (f, t) = (c(from)?, c(to)?);
+    // SAFETY: two valid NUL-terminated paths; no memory is shared.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            f.as_ptr(),
+            libc::AT_FDCWD,
+            t.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS)
+            if std::fs::symlink_metadata(from).is_ok_and(|m| !m.is_dir()) =>
+        {
+            std::fs::hard_link(from, to)?;
+            std::fs::remove_file(from)
+        }
+        _ => Err(e),
+    }
+}
+
 /// Used by search: is `p` a readable, non-binary, not-too-big regular file?
 pub fn read_text_for_search(guard: &PathGuard, p: &Path, max: u64) -> Option<String> {
     if !guard.allowed_abs(p) {

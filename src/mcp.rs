@@ -20,7 +20,7 @@ pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-
 const INSTRUCTIONS: &str = "Tools act on the owner's Linux machine, inside workspace roots. \
 Start with agent_context (the owner's rules; follow them) and session_memory (recall). \
 Navigate with outline, search and find_files, then read_file only the lines you need. \
-Edit with edit_file. For bigger changes, if you have a sandbox, clone at `git rev-parse HEAD`, \
+Edit with edit_file; move, copy or delete with file_op. For bigger changes, if you have a sandbox, clone at `git rev-parse HEAD`, \
 apply `git diff HEAD`, work and test there, then send one apply_patch. \
 Before you finish, session_memory save (title, summary, open items).";
 
@@ -303,6 +303,9 @@ fn summarize(args: &Value) -> Value {
             "offset",
             "limit",
             "overwrite",
+            "action",
+            "to",
+            "recursive",
         ] {
             if let Some(v) = o.get(k) {
                 let v = match v {

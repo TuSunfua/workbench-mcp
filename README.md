@@ -31,14 +31,23 @@ Claude (claude.ai) ──HTTPS──> Cloudflare ──tunnel──> cloudflared
 | `run_command` | chạy chương trình trong allowlist (lệnh `read_only = true` ở chế độ read_only) | ✓ (giới hạn) |
 | `read_output` | xem tiếp output dài của lệnh trước | ✓ |
 | `edit_file` | thay một đoạn chữ chính xác (`old_string`/`new_string`) hoặc nhiều đoạn (`edits`), atomic, all-or-nothing; `expect_sha256` từ chối nếu file đã đổi; trả về sha256 mới để sửa tiếp không cần đọc lại | ✗ |
-| `apply_patch` | áp unified diff nhiều file (tạo/sửa/xoá), all-or-nothing, `expect_sha256`, `dry_run` | ✗ |
+| `apply_patch` | áp unified diff nhiều file (tạo/sửa/xoá/đổi tên), all-or-nothing, `expect_sha256`, `dry_run` | ✗ |
 | `write_file` | tạo file; không ghi đè nếu không có `overwrite=true` | ✗ |
+| `file_op` | `move` (đổi tên), `copy`, `delete`, `mkdir` cho file và thư mục; không ghi đè nếu không có `overwrite=true` (chỉ với file); xoá thư mục có nội dung cần `recursive=true` | ✗ |
 
 Đường dẫn tương đối tính từ root đầu tiên; root khác dùng `@tên/đường/dẫn`.
 
 `outline` hỗ trợ Rust, Python, JS/TS, Go, Java/Kotlin/C#/Scala, C/C++, Swift, Ruby, PHP, shell, Lua, SQL, Markdown, TOML/INI, YAML, Protobuf (nhận diện theo dòng, không cần parser). Ví dụ `src/config.rs` 31 KB cho outline 1,8 KB.
 
-Mô tả tool và hướng dẫn gửi cho agent viết bằng tiếng Anh, ngắn nhất có thể vì agent nhận lại chúng mỗi lượt: `tools/list` khoảng 6,3 KB cho 14 tool (trước đây 7,5 KB cho 13 tool), hướng dẫn 0,5 KB (trước 0,8 KB). Test e2e giữ ngân sách này.
+**Đổi tên, di chuyển, xoá.** `apply_patch` hiểu đoạn `rename from`/`rename to` mà `git diff -M` sinh ra: đổi tên thuần chỉ tốn vài dòng (không gửi lại nội dung), đổi tên kèm sửa thì thêm hunk như bình thường, vẫn all-or-nothing và kiểm `expect_sha256`. Thư mục bị làm rỗng sau khi xoá hay đổi tên sẽ được dọn như git. Ngoài diff, `file_op` làm trực tiếp:
+
+- **Kiểm cả hai đầu:** đường dẫn nguồn và đích đều qua roots và deny list; thư mục được move/copy/delete thì từng mục bên trong cũng được kiểm, nên thư mục chứa `.env`, khoá hay `.git` bị từ chối nguyên khối. Không xoá hay move được chính root.
+- **Không ghi đè ngầm:** đích đã tồn tại thì báo lỗi, trừ khi `overwrite=true` và cả hai là file.
+- **Thay đổi hiện ra một lần:** move là một lệnh rename (dùng `RENAME_NOREPLACE` nên không đè file vừa xuất hiện); copy thư mục dựng ở chỗ tạm rồi rename vào; xoá thư mục thì rename sang chỗ tạm trước rồi mới xoá.
+- **Symlink:** move/delete tác động lên chính symlink, không đụng file đích; copy thư mục bỏ qua symlink và báo số lượng.
+- **Giới hạn:** tối đa 1 triệu mục mỗi thao tác thư mục, copy tối đa `search_scan_mb`; mọi thao tác ghi vào audit log.
+
+Mô tả tool và hướng dẫn gửi cho agent viết bằng tiếng Anh, ngắn nhất có thể vì agent nhận lại chúng mỗi lượt: `tools/list` khoảng 6,9 KB cho 15 tool (trước đây 7,5 KB cho 13 tool), hướng dẫn 0,5 KB (trước 0,8 KB). Test e2e giữ ngân sách này.
 
 ### File kiến thức của agent (`agent_context`)
 
@@ -76,7 +85,7 @@ Vì sao: chỉ phần thay đổi đi qua kết nối (rẻ token hơn nhiều s
 
 Mỗi lần agent kết nối (`initialize`) server cấp một `Mcp-Session-Id` gắn với client OAuth đó. Mọi tool call trong phiên được gom lại:
 
-- **Server tự ghi** (agent không cần làm gì): file đã sửa qua `edit_file`/`write_file`/`apply_patch` (chỉ đường dẫn + số lần), lệnh đã chạy dạng `cargo test` (chỉ chương trình + subcommand, không lưu đối số), số tool call. Phiên chỉ đọc không tạo mục nào.
+- **Server tự ghi** (agent không cần làm gì): file đã sửa qua `edit_file`/`write_file`/`apply_patch`/`file_op` (chỉ đường dẫn + số lần), lệnh đã chạy dạng `cargo test` (chỉ chương trình + subcommand, không lưu đối số), số tool call. Phiên chỉ đọc không tạo mục nào.
 - **Agent ghi**: cuối phiên gọi `session_memory(action="save", title, summary, open, files)`: tiêu đề ≤120 ký tự, tóm tắt ≤2000 ký tự (mục tiêu, đã đổi gì, quyết định), việc còn dở, file chính.
 - **Đầu phiên sau**: `session_memory()` trả danh sách một dòng mỗi phiên + việc còn dở, gói trong ~1800 ký tự (`recall_chars`); `path=` để lọc theo thư mục; `action="get", id=N` khi cần chi tiết.
 
@@ -256,7 +265,7 @@ Không chống được — hãy tự cân nhắc:
 ## Phát triển
 
 ```bash
-cargo test                       # 48 unit test + 9 e2e (OAuth, CIMD, agent_context, apply_patch, session_memory, file đặc biệt, dọn tiến trình, kill switch)
+cargo test                       # 50 unit test + 10 e2e (OAuth, CIMD, agent_context, apply_patch, đổi tên/file_op, session_memory, file đặc biệt, dọn tiến trình, kill switch)
 cargo clippy --all-targets -- -D warnings
 RUST_LOG=workbench_mcp=debug workbench-mcp serve
 ```

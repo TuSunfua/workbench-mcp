@@ -342,7 +342,7 @@ async fn full_flow() {
         "tools/list {tools_bytes} bytes, {} tools; instructions {instr_bytes} bytes",
         names.len()
     );
-    assert!(tools_bytes < 7000 && instr_bytes < 600, "tools/list grew");
+    assert!(tools_bytes < 7200 && instr_bytes < 600, "tools/list grew");
 
     // Tools.
     let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
@@ -877,6 +877,120 @@ diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b
     );
 }
 
+#[tokio::test]
+async fn renames_and_file_ops() {
+    let e = setup();
+    let (_, access, _) = connect(&e, 0).await;
+    let read = |p: &str| std::fs::read_to_string(e.ws.join(p)).unwrap();
+    std::fs::create_dir_all(e.ws.join("old/deep")).unwrap();
+    std::fs::write(e.ws.join("old/deep/a.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(e.ws.join("b.txt"), "bee\n").unwrap();
+
+    // apply_patch: a pure rename (as git diff -M writes it) plus a rename with
+    // changes, in one all-or-nothing patch. The emptied directories go.
+    let patch = "diff --git a/old/deep/a.txt b/new/a.txt\nsimilarity index 100%\n\
+rename from old/deep/a.txt\nrename to new/a.txt\n\
+diff --git a/b.txt b/c.txt\nsimilarity index 50%\nrename from b.txt\nrename to c.txt\n\
+index 1..2 100644\n--- a/b.txt\n+++ b/c.txt\n@@ -1 +1 @@\n-bee\n+sea\n";
+    let (t, err) = tool(&e.app, &access, "apply_patch", json!({"patch": patch})).await;
+    assert!(!err, "{t}");
+    assert!(t.contains("R old/deep/a.txt -> new/a.txt +0 -0"), "{t}");
+    assert!(t.contains("R b.txt -> c.txt +1 -1 sha256="), "{t}");
+    assert_eq!(read("new/a.txt"), "one\ntwo\nthree\n");
+    assert_eq!(read("c.txt"), "sea\n");
+    assert!(!e.ws.join("b.txt").exists() && !e.ws.join("old").exists());
+
+    // A rename onto an existing file, or a stale hash, writes nothing; a
+    // failing later file rolls the rename back.
+    let onto = "rename from c.txt\nrename to new/a.txt\n";
+    let (t, err) = tool(&e.app, &access, "apply_patch", json!({"patch": onto})).await;
+    assert!(err && t.contains("already exists"), "{t}");
+    let stale = "rename from c.txt\nrename to d.txt\n";
+    let (t, err) = tool(
+        &e.app,
+        &access,
+        "apply_patch",
+        json!({"patch": stale, "expect_sha256": {"c.txt": "deadbeefdead"}}),
+    )
+    .await;
+    assert!(err && t.contains("changed since"), "{t}");
+    let partial = "rename from c.txt\nrename to d.txt\n\
+--- a/new/a.txt\n+++ b/new/a.txt\n@@ -1 +1 @@\n-nope\n+x\n";
+    let (t, err) = tool(&e.app, &access, "apply_patch", json!({"patch": partial})).await;
+    assert!(err && t.contains("does not match"), "{t}");
+    assert!(e.ws.join("c.txt").exists() && !e.ws.join("d.txt").exists());
+    let secret = "rename from c.txt\nrename to .env.new\n";
+    let (_, err) = tool(&e.app, &access, "apply_patch", json!({"patch": secret})).await;
+    assert!(err);
+    let secret = "rename from .env\nrename to env.txt\n";
+    let (_, err) = tool(&e.app, &access, "apply_patch", json!({"patch": secret})).await;
+    assert!(err && !e.ws.join("env.txt").exists());
+
+    // file_op: move a dir (new parents created), copy, delete, mkdir.
+    let op = |args: Value| tool(&e.app, &access, "file_op", args);
+    let (t, err) = op(json!({"action":"move","path":"new","to":"lib/moved"})).await;
+    assert!(
+        !err && t.contains("moved new/ -> lib/moved (1 files)"),
+        "{t}"
+    );
+    assert_eq!(read("lib/moved/a.txt"), "one\ntwo\nthree\n");
+    let (t, err) = op(json!({"action":"copy","path":"lib/moved","to":"lib/copy"})).await;
+    assert!(
+        !err && t.contains("copied lib/moved/ -> lib/copy/ (1 files"),
+        "{t}"
+    );
+    assert_eq!(read("lib/copy/a.txt"), "one\ntwo\nthree\n");
+    let (t, err) = op(json!({"action":"copy","path":"c.txt","to":"lib/copy/a.txt"})).await;
+    assert!(err && t.contains("already exists"), "{t}");
+    let (t, err) =
+        op(json!({"action":"copy","path":"c.txt","to":"lib/copy/a.txt","overwrite":true})).await;
+    assert!(!err, "{t}");
+    assert_eq!(read("lib/copy/a.txt"), "sea\n");
+    let (t, err) =
+        op(json!({"action":"move","path":"lib/moved","to":"lib/copy","overwrite":true})).await;
+    assert!(err && t.contains("files only"), "{t}");
+    let (t, err) = op(json!({"action":"move","path":"lib","to":"lib/inner"})).await;
+    assert!(err && t.contains("inside itself"), "{t}");
+    let (t, err) = op(json!({"action":"delete","path":"lib/copy"})).await;
+    assert!(err && t.contains("recursive=true"), "{t}");
+    let (t, err) = op(json!({"action":"delete","path":"lib/copy","recursive":true})).await;
+    assert!(!err && t.contains("deleted lib/copy/"), "{t}");
+    assert!(!e.ws.join("lib/copy").exists());
+    let (t, err) = op(json!({"action":"mkdir","path":"empty/dir"})).await;
+    assert!(!err && t.contains("created empty/dir/"), "{t}");
+    assert!(e.ws.join("empty/dir").is_dir());
+    let (t, err) = op(json!({"action":"delete","path":"empty/dir"})).await;
+    assert!(!err && t.contains("deleted empty/dir/"), "{t}");
+
+    // A symlink is moved or deleted as itself, never its target.
+    std::os::unix::fs::symlink(e.ws.join("c.txt"), e.ws.join("link")).unwrap();
+    let (t, err) = op(json!({"action":"delete","path":"link"})).await;
+    assert!(!err && t.contains("symlink"), "{t}");
+    assert!(e.ws.join("c.txt").exists());
+
+    // Secrets, trees holding them, roots and paths outside stay out of reach.
+    std::fs::create_dir_all(e.ws.join("proj")).unwrap();
+    std::fs::write(e.ws.join("proj/.env"), "K=v\n").unwrap();
+    std::fs::write(e.ws.join("proj/main.rs"), "fn main() {}\n").unwrap();
+    for args in [
+        json!({"action":"delete","path":".env"}),
+        json!({"action":"move","path":".env","to":"x.txt"}),
+        json!({"action":"copy","path":"c.txt","to":".env.local"}),
+        json!({"action":"delete","path":"proj","recursive":true}),
+        json!({"action":"move","path":"proj","to":"proj2"}),
+        json!({"action":"copy","path":"proj","to":"proj2"}),
+        json!({"action":"delete","path":".","recursive":true}),
+        json!({"action":"delete","path":"@ws","recursive":true}),
+        json!({"action":"move","path":"c.txt","to":"../outside2.txt"}),
+        json!({"action":"move","path":"../outside.txt","to":"in.txt"}),
+    ] {
+        let (t, err) = op(args.clone()).await;
+        assert!(err, "{args} -> {t}");
+    }
+    assert!(e.ws.join("proj/.env").exists() && e.ws.join(".env").exists());
+    assert!(!e.ws.join("proj2").exists() && !e.ws.join("x.txt").exists());
+}
+
 async fn authorize_page(e: &Env, client_id: &str, redirect: &str) -> (StatusCode, String) {
     let q = form(&[
         ("response_type", "code"),
@@ -1179,6 +1293,30 @@ async fn special_files_and_modes() {
     assert!(!err, "{txt}");
     let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode, 0o755);
+    // Nor does a copy; and a FIFO is not copied (that would block).
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o6755)).unwrap();
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "file_op",
+        json!({"action":"copy","path":"tool.sh","to":"tool2.sh"}),
+    )
+    .await;
+    assert!(!err, "{txt}");
+    let mode = std::fs::metadata(e.ws.join("tool2.sh"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode, 0o755);
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "file_op",
+        json!({"action":"copy","path":"pipe","to":"pipe2"}),
+    )
+    .await;
+    assert!(err && txt.contains("not a regular file"), "{txt}");
 }
 
 /// Is a process gone (or only a zombie waiting to be reaped)?
