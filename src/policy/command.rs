@@ -1,6 +1,7 @@
 //! Command allowlist. A command runs only if some rule matches its program,
 //! its first argument (subcommand) and contains none of the rule's denied args.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::config::{CommandRule, Mode};
@@ -109,21 +110,36 @@ impl CommandPolicy {
         }
     }
 
-    /// One line per allowed rule, for `server_info`.
+    /// One line per allowed program with its subcommands, for `server_info`.
     pub fn describe(&self, mode: Mode) -> String {
-        let mut s = String::new();
+        // (program, subcommands, any first argument allowed)
+        let mut groups: Vec<(&str, Vec<&str>, bool)> = Vec::new();
         for r in &self.rules {
             if mode == Mode::ReadOnly && !r.rule.read_only {
                 continue;
             }
-            s.push_str("  ");
-            s.push_str(&r.rule.program);
-            if !r.rule.subcommands.is_empty() {
-                s.push_str(" [");
-                s.push_str(&r.rule.subcommands.join("|"));
-                s.push(']');
+            let i = groups
+                .iter()
+                .position(|g| g.0 == r.rule.program)
+                .unwrap_or_else(|| {
+                    groups.push((&r.rule.program, Vec::new(), false));
+                    groups.len() - 1
+                });
+            let g = &mut groups[i];
+            g.2 |= r.rule.subcommands.is_empty();
+            for sc in &r.rule.subcommands {
+                if !g.1.contains(&sc.as_str()) {
+                    g.1.push(sc);
+                }
             }
-            s.push('\n');
+        }
+        let mut s = String::new();
+        for (program, subs, any) in groups {
+            if any || subs.is_empty() {
+                let _ = writeln!(s, "  {program}");
+            } else {
+                let _ = writeln!(s, "  {program} [{}]", subs.join("|"));
+            }
         }
         if s.is_empty() {
             s.push_str("  (none)\n");

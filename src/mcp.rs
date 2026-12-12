@@ -272,7 +272,10 @@ async fn process(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> O
                 Ok(tool_result(text, is_error))
             } else {
                 Ok(tool_result(
-                    "error: rate limit reached; slow down".into(),
+                    format!(
+                        "error: tool call rate limit reached; retry in {}s",
+                        app.tool_rate.seconds_left().max(1)
+                    ),
                     true,
                 ))
             }
