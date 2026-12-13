@@ -4,10 +4,9 @@ use std::fmt::Write as _;
 
 use serde::Deserialize;
 
-use super::{ToolError, ToolResult};
+use super::{ToolCtx, ToolError, ToolResult};
 use crate::config::MemoryScope;
 use crate::memory::{self, Note};
-use crate::server::AppState;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,9 +23,10 @@ pub struct SessionArgs {
     pub all: bool,
 }
 
-/// The book this caller may use, decided from its token only.
-pub fn book_key(app: &AppState, client_id: &str) -> (String, String) {
-    match app.cfg.memory.scope {
+/// The book this caller may use in this workspace, decided from its token only.
+pub fn book_key(c: &ToolCtx) -> (String, String) {
+    let (app, client_id) = (&c.app, c.client_id.as_str());
+    let (key, label) = match app.cfg.memory.scope {
         MemoryScope::Client => {
             let label = app
                 .store
@@ -41,22 +41,22 @@ pub fn book_key(app: &AppState, client_id: &str) -> (String, String) {
             let p = app.cfg.context.detect(&hints);
             (format!("agent:{p}"), format!("agent profile '{p}'"))
         }
-    }
+    };
+    let ws = &c.ws.name;
+    (
+        format!("{key} ws:{ws}"),
+        format!("{label} in workspace '{ws}'"),
+    )
 }
 
 /// Called after each successful tool call.
-pub fn record(
-    app: &AppState,
-    client_id: &str,
-    sid: Option<&str>,
-    touched: &[String],
-    command: Option<&str>,
-) {
-    if !app.cfg.memory.enabled {
+pub fn record(c: &ToolCtx, touched: &[String], command: Option<&str>) {
+    if !c.cfg.memory.enabled {
         return;
     }
-    let (key, label) = book_key(app, client_id);
-    app.memory.record(&key, &label, sid, touched, command);
+    let (key, label) = book_key(c);
+    c.memory
+        .record(&key, &label, c.sid.as_deref(), touched, command);
 }
 
 fn related(a: &str, b: &str) -> bool {
@@ -69,13 +69,9 @@ fn related(a: &str, b: &str) -> bool {
         || b.starts_with(&format!("{a}/"))
 }
 
-pub fn session_memory(
-    app: &AppState,
-    a: SessionArgs,
-    client_id: &str,
-    sid: Option<&str>,
-) -> ToolResult {
-    let (key, label) = book_key(app, client_id);
+pub fn session_memory(c: &ToolCtx, a: SessionArgs) -> ToolResult {
+    let (app, sid, client_id) = (&c.app, c.sid.as_deref(), c.client_id.as_str());
+    let (key, label) = book_key(c);
     let m = &app.memory;
     match a.action.as_deref().unwrap_or("recall") {
         "recall" => {

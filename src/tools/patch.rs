@@ -479,8 +479,8 @@ pub fn apply_patch(app: &ToolCtx, a: PatchArgs) -> ToolResult {
             .or_else(|| a.expect_sha256.get(&input));
         match op {
             Op::Create => {
-                let r = app.view.guard.resolve(&input, Intent::Create)?;
-                app.view.guard.check_write(r.root)?;
+                let r = app.ws.guard.resolve(&input, Intent::Create)?;
+                app.ws.guard.check_write()?;
                 if std::fs::symlink_metadata(&r.abs).is_ok() {
                     return Err(ToolError::msg(format!(
                         "{rel}: already exists (patch says new file)"
@@ -491,7 +491,7 @@ pub fn apply_patch(app: &ToolCtx, a: PatchArgs) -> ToolResult {
                     return Err(ToolError::msg(format!("{rel}: exceeds max_write_bytes")));
                 }
                 plan.push(Planned {
-                    display: r.display(&app.view.guard),
+                    display: r.display(&app.ws.guard),
                     abs: r.abs,
                     op,
                     new: text.into_bytes(),
@@ -501,8 +501,8 @@ pub fn apply_patch(app: &ToolCtx, a: PatchArgs) -> ToolResult {
                 });
             }
             Op::Modify | Op::Delete => {
-                let r = app.view.guard.resolve(&input, Intent::Existing)?;
-                app.view.guard.check_write(r.root)?;
+                let r = app.ws.guard.resolve(&input, Intent::Existing)?;
+                app.ws.guard.check_write()?;
                 let meta = std::fs::symlink_metadata(&r.abs).map_err(ToolError::io)?;
                 if !meta.is_file() {
                     return Err(ToolError::msg(format!("{rel}: not a regular file")));
@@ -544,7 +544,7 @@ pub fn apply_patch(app: &ToolCtx, a: PatchArgs) -> ToolResult {
                     (t.into_bytes(), ad, rm)
                 };
                 plan.push(Planned {
-                    display: r.display(&app.view.guard),
+                    display: r.display(&app.ws.guard),
                     abs: r.abs,
                     op,
                     new,
@@ -595,7 +595,7 @@ pub fn apply_patch(app: &ToolCtx, a: PatchArgs) -> ToolResult {
     for p in &plan {
         let res = match &p.op {
             Op::Modify => write_atomic(&p.abs, &p.new, p.old.as_ref().map(|o| &o.1)),
-            Op::Create => create_new(&app.view.guard, &p.abs, &p.new, None),
+            Op::Create => create_new(&app.ws.guard, &p.abs, &p.new, None),
             Op::Delete => std::fs::remove_file(&p.abs).map_err(ToolError::io),
             Op::Rename { from, changed, .. } => rename(app, p, from, *changed),
         };
@@ -633,11 +633,11 @@ pub fn apply_patch(app: &ToolCtx, a: PatchArgs) -> ToolResult {
 
 /// Remove the now-empty parent directories of `abs`, never a root itself.
 fn prune_empty_dirs(app: &ToolCtx, abs: &Path) {
-    let roots = app.view.guard.roots();
+    let roots = app.ws.guard.roots();
     let mut dir = abs.parent();
     while let Some(d) = dir {
         if roots.iter().any(|(_, r)| r == d)
-            || !app.view.guard.allowed_abs(d)
+            || !app.ws.guard.allowed_abs(d)
             || std::fs::remove_dir(d).is_err()
         {
             break;
@@ -655,10 +655,10 @@ fn plan_rename(
     (from, from_in): (&str, &str),
     (to, to_in): (&str, &str),
 ) -> Result<Planned, ToolError> {
-    let src = app.view.guard.resolve_entry(from_in, Intent::Existing)?;
-    let dst = app.view.guard.resolve_entry(to_in, Intent::Create)?;
-    app.view.guard.check_write(src.root)?;
-    app.view.guard.check_write(dst.root)?;
+    let src = app.ws.guard.resolve_entry(from_in, Intent::Existing)?;
+    let dst = app.ws.guard.resolve_entry(to_in, Intent::Create)?;
+    app.ws.guard.check_write()?;
+    app.ws.guard.check_write()?;
     if src.abs == dst.abs {
         return Err(ToolError::msg(format!("{from}: renamed to itself")));
     }
@@ -705,10 +705,10 @@ fn plan_rename(
         (vec![], Some((vec![], meta)), 0, 0)
     };
     Ok(Planned {
-        display: dst.display(&app.view.guard),
+        display: dst.display(&app.ws.guard),
         abs: dst.abs,
         op: Op::Rename {
-            from_display: src.display(&app.view.guard),
+            from_display: src.display(&app.ws.guard),
             from: src.abs,
             changed,
         },
@@ -723,9 +723,9 @@ fn plan_rename(
 fn rename(app: &ToolCtx, p: &Planned, from: &Path, changed: bool) -> Result<(), ToolError> {
     let meta = p.old.as_ref().map(|o| &o.1);
     if changed {
-        create_new(&app.view.guard, &p.abs, &p.new, meta)?;
+        create_new(&app.ws.guard, &p.abs, &p.new, meta)?;
     } else {
-        make_parent(&app.view.guard, &p.abs)?;
+        make_parent(&app.ws.guard, &p.abs)?;
         match rename_noreplace(from, &p.abs) {
             Ok(()) => return Ok(()),
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
@@ -739,7 +739,7 @@ fn rename(app: &ToolCtx, p: &Planned, from: &Path, changed: bool) -> Result<(), 
             return Err(ToolError::msg("too large to move across filesystems"));
         }
         let data = std::fs::read(from).map_err(ToolError::io)?;
-        create_new(&app.view.guard, &p.abs, &data, meta)?;
+        create_new(&app.ws.guard, &p.abs, &data, meta)?;
     }
     if let Err(e) = std::fs::remove_file(from) {
         let _ = std::fs::remove_file(&p.abs);

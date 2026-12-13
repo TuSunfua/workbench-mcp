@@ -23,6 +23,7 @@ struct Env {
     app: axum::Router,
     data: std::path::PathBuf,
     ws: std::path::PathBuf,
+    config: std::path::PathBuf,
     key: Vec<u8>,
 }
 
@@ -31,7 +32,10 @@ fn setup() -> Env {
 }
 
 fn setup_with(extra: &str) -> Env {
-    setup_full("[[workspace]]\nname = \"ws\"\npath = \"{WS}\"\n", extra)
+    setup_full(
+        "[[workspace]]\nname = \"ws\"\nmode = \"read_write\"\nprojects = [{ name = \"ws\", path = \"{WS}\" }]\n",
+        extra,
+    )
 }
 
 /// `workspaces` and `extra` are TOML; {WS} is the main project, {TMP} the temp dir.
@@ -54,25 +58,27 @@ fn setup_full(workspaces: &str, extra: &str) -> Env {
             .replace("{TMP}", &t.path().display().to_string())
     };
     let toml = format!(
-        "[server]\npublic_url = \"https://{HOST}\"\ndata_dir = \"{}\"\nmode = \"read_write\"\n{}\n{}",
+        "[server]\npublic_url = \"https://{HOST}\"\ndata_dir = \"{}\"\n{}\n{}",
         data.display(),
         fill(workspaces),
         fill(extra)
     );
-    let mut cfg: Config = toml::from_str(&toml).unwrap();
-    cfg.finish().unwrap();
+    let config = t.path().join("config.toml");
+    std::fs::write(&config, &toml).unwrap();
+    let cfg = Config::load(&config).unwrap();
     let key = workbench_mcp::util::random_bytes(20);
     let secrets = Secrets::from_parts(AuthFile {
         password_hash: hash_password(PASSWORD).unwrap(),
         totp_secret: Some(base32_encode(&key)),
     })
     .unwrap();
-    let state = AppState::new(cfg, secrets, None, true).unwrap();
+    let state = AppState::new(cfg, secrets, Some(&config), true).unwrap();
     Env {
         _t: t,
         app: router(state),
         data,
         ws,
+        config,
         key,
     }
 }
@@ -521,7 +527,10 @@ async fn full_flow() {
         json!({"program":"bash","args":["-c","id"]}),
     )
     .await;
-    assert!(err && txt.contains("not allowlisted"), "{txt}");
+    assert!(
+        err && txt.contains("not allowed in this workspace"),
+        "{txt}"
+    );
     if workbench_mcp::policy::command::which("git").is_some() {
         let (txt, _) = tool(
             &e.app,
@@ -530,7 +539,7 @@ async fn full_flow() {
             json!({"program":"git","args":["status","--short"]}),
         )
         .await;
-        assert!(txt.starts_with("$ git status --short"), "{txt}");
+        assert!(txt.starts_with("(exit "), "{txt}");
         let (txt, err) = tool(
             &e.app,
             &access,
@@ -1500,15 +1509,19 @@ async fn commands_leave_nothing_behind() {
 }
 
 #[tokio::test]
-async fn two_workspaces_are_equal() {
-    let e = setup_with("[[workspace]]\nname = \"two\"\npath = \"{TMP}/two\"\n");
+async fn two_projects_are_equal() {
+    let e = setup_full(
+        "[[workspace]]\nname = \"w\"\nmode = \"read_write\"\n\
+         projects = [{ name = \"ws\", path = \"{WS}\" }, \"{TMP}/two\"]\n",
+        "",
+    );
     let two = e.ws.parent().unwrap().join("two");
     std::fs::create_dir_all(two.join("src")).unwrap();
     std::fs::write(two.join("src/lib.rs"), "pub fn hello2() {}\n").unwrap();
     std::fs::write(two.join("notes.md"), "# Notes\n").unwrap();
     let (_, access, _) = connect(&e, 0).await;
 
-    // Listings and searches with no path cover every workspace, shown alike.
+    // Listings and searches with no path cover every project, shown alike.
     let (txt, err) = tool(&e.app, &access, "list_dir", json!({"depth": 1})).await;
     assert!(
         !err && txt.contains("@ws/\n") && txt.contains("@two/\n"),
@@ -1528,7 +1541,7 @@ async fn two_workspaces_are_equal() {
         "{txt}"
     );
 
-    // A relative path goes to the one workspace that has it; else say which.
+    // A relative path goes to the one project that has it; else say which.
     let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"notes.md"})).await;
     assert!(!err && txt.contains("1|# Notes"), "{txt}");
     let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
@@ -1556,20 +1569,31 @@ async fn two_workspaces_are_equal() {
     );
 }
 
+fn job_id(txt: &str) -> u64 {
+    txt.split("id=")
+        .nth(1)
+        .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no job id in {txt}"))
+}
+
 #[tokio::test]
-async fn connectors_see_only_their_workspaces() {
+async fn each_session_works_in_one_workspace() {
     let e = setup_full(
-        "[[workspace]]\nname = \"main\"\nprojects = [{ name = \"ws\", path = \"{WS}\" }]\n\
-         [[workspace]]\nname = \"other\"\nmode = \"read_only\"\nprojects = [\"{TMP}/two\"]\n",
+        "[[workspace]]\nname = \"main\"\nmode = \"read_write\"\nprojects = [{ name = \"ws\", path = \"{WS}\" }]\n\
+         [[workspace]]\nname = \"other\"\ndescription = \"Docs, read only\"\n\
+         projects = [\"{TMP}/two\", { name = \"ws\", path = \"{WS}\" }]\n",
         "[[command]]\nprogram = \"sleep\"\nread_only = true\n",
     );
     let two = e.ws.parent().unwrap().join("two");
     std::fs::write(two.join("notes.md"), "# Two\n").unwrap();
+    let abs = e.ws.join("src/lib.rs").canonicalize().unwrap();
 
+    // One workspace granted: it is the session's, nothing to pick.
     let (_, only_main, _) = connect_with(&e, 0, &[("ws_main", "on")]).await;
     let (txt, _) = tool(&e.app, &only_main, "server_info", json!({})).await;
     assert!(
-        txt.contains("workspace main (read_write)") && !txt.contains("other"),
+        txt.starts_with("main (read_write)") && !txt.contains("other"),
         "{txt}"
     );
     let (txt, err) = tool(
@@ -1580,16 +1604,15 @@ async fn connectors_see_only_their_workspaces() {
     )
     .await;
     assert!(err && txt.contains("unknown project"), "{txt}");
-    let abs = two.join("notes.md").canonicalize().unwrap();
+    let outside = two.join("notes.md").canonicalize().unwrap();
     let (txt, err) = tool(
         &e.app,
         &only_main,
         "read_file",
-        json!({"path": abs.to_string_lossy()}),
+        json!({"path": outside.to_string_lossy()}),
     )
     .await;
     assert!(err && txt.contains("outside"), "{txt}");
-    // One project: plain relative paths.
     let (txt, err) = tool(
         &e.app,
         &only_main,
@@ -1599,65 +1622,214 @@ async fn connectors_see_only_their_workspaces() {
     .await;
     assert!(!err && txt.contains("hello"), "{txt}");
 
+    // Two granted: the session picks one first, then stays in it.
     let (_, both, _) = connect_with(&e, 1, &[("ws_main", "on"), ("ws_other", "on")]).await;
-    let (txt, err) = tool(&e.app, &both, "read_file", json!({"path":"@two/notes.md"})).await;
-    assert!(!err && txt.contains("# Two"), "{txt}");
-    let (txt, err) = tool(
-        &e.app,
+    let (s, h, b) = mcp_raw(
+        &e,
         &both,
+        None,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let instr = serde_json::from_str::<Value>(&b).unwrap()["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        instr.contains("use_workspace")
+            && instr.contains("main (read_write)")
+            && instr.contains("other (read_only): Docs, read only"),
+        "{instr}"
+    );
+    let sid = h["mcp-session-id"].to_str().unwrap().to_string();
+    let (txt, err) = stool(
+        &e,
+        &both,
+        &sid,
+        "read_file",
+        json!({"path":"@two/notes.md"}),
+    )
+    .await;
+    assert!(err && txt.contains("no workspace picked"), "{txt}");
+    let (txt, err) = stool(&e, &both, &sid, "use_workspace", json!({"name":"other"})).await;
+    assert!(
+        !err && txt.starts_with("Working in other (read_only)"),
+        "{txt}"
+    );
+    let (txt, err) = stool(&e, &both, &sid, "use_workspace", json!({"name":"main"})).await;
+    assert!(err && txt.contains("cannot switch"), "{txt}");
+    let (txt, err) = stool(
+        &e,
+        &both,
+        &sid,
+        "read_file",
+        json!({"path":"@two/notes.md"}),
+    )
+    .await;
+    assert!(!err && txt.contains("# Two"), "{txt}");
+    // The same folder can be a project of several workspaces.
+    let (txt, err) = stool(
+        &e,
+        &both,
+        &sid,
+        "read_file",
+        json!({"path":"@ws/src/lib.rs"}),
+    )
+    .await;
+    assert!(!err && txt.contains("hello"), "{txt}");
+    let (txt, err) = stool(
+        &e,
+        &both,
+        &sid,
         "write_file",
         json!({"path":"@two/x.md","content":"x"}),
     )
     .await;
-    assert!(
-        err && txt.contains("workspace 'other' is read-only"),
-        "{txt}"
-    );
-    let (txt, err) = tool(
-        &e.app,
+    assert!(err && txt.contains("read-only"), "{txt}");
+    if workbench_mcp::policy::command::which("git").is_some() {
+        let (txt, err) = stool(
+            &e,
+            &both,
+            &sid,
+            "run_command",
+            json!({"program":"git","args":["add","."],"cwd":"@two"}),
+        )
+        .await;
+        assert!(err && txt.contains("needs a read_write workspace"), "{txt}");
+    }
+
+    // A new session of the same connector picks again.
+    let sid2 = init(&e, &both).await;
+    let (txt, err) = stool(&e, &both, &sid2, "use_workspace", json!({"name":"main"})).await;
+    assert!(!err, "{txt}");
+    let (txt, err) = stool(
+        &e,
         &both,
+        &sid2,
         "edit_file",
         json!({"path":"@ws/src/lib.rs","old_string":"\"hello\"","new_string":"\"hi\""}),
     )
     .await;
     assert!(!err, "{txt}");
-    if workbench_mcp::policy::command::which("git").is_some() {
-        let (txt, err) = tool(
-            &e.app,
-            &both,
-            "run_command",
-            json!({"program":"git","args":["add","."],"cwd":"@two"}),
-        )
-        .await;
-        assert!(
-            err && txt.contains("workspace 'other'") && txt.contains("read_only"),
-            "{txt}"
-        );
-        let (txt, err) = tool(
-            &e.app,
-            &both,
-            "run_command",
-            json!({"program":"git","args":["diff", abs.to_string_lossy()],"cwd":"@ws"}),
-        )
-        .await;
-        assert!(err && txt.contains("another workspace"), "{txt}");
+    let (txt, err) = stool(
+        &e,
+        &both,
+        &sid2,
+        "run_command",
+        json!({"program":"cat","args":[abs.to_string_lossy()],"cwd":"@ws"}),
+    )
+    .await;
+    assert!(
+        err && txt.contains("not allowed in this workspace"),
+        "{txt}"
+    );
 
-        let (txt, err) = tool(
-            &e.app,
-            &both,
-            "run_command",
-            json!({"program":"sleep","args":["1"],"cwd":"@ws","wait_secs":0}),
-        )
-        .await;
-        let id: u64 = txt
-            .split("id=")
-            .nth(1)
-            .and_then(|r| r.split(')').next())
-            .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("{txt} {err}"));
-        let (txt, err) = tool(&e.app, &only_main, "read_output", json!({"id": id})).await;
-        assert!(err && txt.contains("unknown"), "{txt}");
-        let (txt, _) = tool(&e.app, &both, "read_output", json!({"id": id})).await;
-        assert!(txt.contains("(exit "), "{txt}");
-    }
+    // Jobs belong to the connector that started them.
+    let (txt, _) = stool(
+        &e,
+        &both,
+        &sid2,
+        "run_command",
+        json!({"program":"sleep","args":["1"],"wait_secs":0}),
+    )
+    .await;
+    let id = job_id(&txt);
+    let (txt, err) = tool(&e.app, &only_main, "read_output", json!({"id": id})).await;
+    assert!(err && txt.contains("unknown"), "{txt}");
+    let (txt, _) = stool(&e, &both, &sid, "read_output", json!({"id": id})).await;
+    assert!(txt.contains("(exit 0"), "{txt}");
+}
+
+#[tokio::test]
+async fn config_changes_apply_without_restart() {
+    let e = setup();
+    let (_, access, _) = connect(&e, 0).await;
+    std::fs::create_dir_all(e.ws.parent().unwrap().join("two")).unwrap();
+    let mut doc = workbench_mcp::admin::ConfigDoc::open(&e.config).unwrap();
+    doc.add_project(
+        "ws",
+        &e.ws.parent().unwrap().join("two"),
+        None,
+        Some("second"),
+    )
+    .unwrap();
+    let echo = toml::from_str("program = \"echo\"\nread_only = true").unwrap();
+    doc.add_command(Some("ws"), &echo).unwrap();
+    doc.save().unwrap();
+    // The server looks at the file at most once a second.
+    let f = std::fs::File::options()
+        .write(true)
+        .open(&e.config)
+        .unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (txt, _) = tool(&e.app, &access, "server_info", json!({})).await;
+    assert!(
+        txt.contains("@two: second") && txt.contains("echo"),
+        "{txt}"
+    );
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"echo","args":["hi"],"cwd":"@ws"}),
+    )
+    .await;
+    assert!(!err && txt.contains("hi"), "{txt}");
+
+    // A broken edit keeps the running config.
+    std::fs::write(&e.config, "not toml [").unwrap();
+    let f = std::fs::File::options()
+        .write(true)
+        .open(&e.config)
+        .unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "read_file",
+        json!({"path":"@ws/src/lib.rs"}),
+    )
+    .await;
+    assert!(!err, "{txt}");
+}
+
+#[tokio::test]
+async fn a_dropped_connection_leaves_the_command_running() {
+    let e = setup_with("[[command]]\nprogram = \"sh\"\n");
+    let (_, access, _) = connect(&e, 0).await;
+    // The client gives up (network gone) while the command runs.
+    let call = tool(
+        &e.app,
+        &access,
+        "run_command",
+        json!({"program":"sh","args":["-c","sleep 1; echo finished"],"wait_secs":30}),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), call)
+            .await
+            .is_err()
+    );
+    // Back online: find it again and read the result.
+    let (txt, err) = tool(&e.app, &access, "read_output", json!({})).await;
+    assert!(
+        !err && txt.contains("sh -c") && txt.contains("running"),
+        "{txt}"
+    );
+    let id = job_id(&txt);
+    let (txt, err) = tool(
+        &e.app,
+        &access,
+        "read_output",
+        json!({"id": id, "wait_secs": 10}),
+    )
+    .await;
+    assert!(
+        !err && txt.contains("(exit 0") && txt.contains("finished"),
+        "{txt}"
+    );
 }

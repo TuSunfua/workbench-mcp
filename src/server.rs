@@ -48,8 +48,8 @@ pub struct AppState {
     pub client_info: std::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Session notes per client (`session_memory`).
     pub memory: crate::memory::MemoryStore,
-    /// MCP session id -> (OAuth client id, last seen).
-    pub mcp_sessions: std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>,
+    /// MCP session id -> its client and picked workspace.
+    pub mcp_sessions: std::sync::Mutex<std::collections::HashMap<String, crate::mcp::McpSession>>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     disable_file: PathBuf,
@@ -108,17 +108,6 @@ impl AppState {
         cfg.limits.resolve(crate::config::Machine::detect());
         let dd = cfg.server.data_dir.clone();
         let workspaces = Workspaces::new(&cfg, config_path)?;
-        for (name, root) in workspaces.all().iter().flat_map(|w| &w.projects) {
-            if dd.starts_with(root) || std::fs::canonicalize(&dd).is_ok_and(|d| d.starts_with(root))
-            {
-                tracing::warn!("data_dir is inside project '{name}'; it is still blocked from tools, but keep it outside");
-            }
-            if *root == crate::config::home_dir() {
-                tracing::warn!(
-                    "project '{name}' is your whole home directory; consider a narrower one"
-                );
-            }
-        }
         let o = &cfg.oauth;
         let store = Store::open(
             persist.then(|| dd.join("state.json")),

@@ -8,16 +8,20 @@ bind = "127.0.0.1:8787"                 # loopback only; cloudflared connects lo
 public_url = "https://workbench.example.com"  # the hostname your Cloudflare Tunnel serves;
                                               # agents connect to <public_url>/mcp
 data_dir = "~/.local/share/workbench-mcp"
-mode = "read_only"                      # default for workspaces that set no mode
 # allow_non_loopback = false            # only for Docker setups that need it
 # allowed_origins = ["https://claude.ai"]  # browser origins besides public_url (default shown)
 
 # ---- Workspaces ----------------------------------------------------------
-# A workspace is a set of projects (folders) with a mode and a command
-# allowlist. When you approve a connector you tick the workspaces it may use;
-# it never sees the others. Agents address files as "@project/path" (with one
-# project, plain relative paths work). Project names are unique across all
-# workspaces; a bare path is named after its last folder.
+# A workspace is a set of projects (folders) with a mode (read_only by
+# default) and a command allowlist. When you approve a connector you tick the
+# workspaces it may use; it never sees the others. Each agent session works in
+# one of them, picked at its start. Agents address files as "@project/path"
+# (with one project, plain relative paths work). Project names are unique in a
+# workspace; a bare path is named after its last folder. A folder may be in
+# several workspaces. Descriptions (one line, optional) are shown to agents.
+#
+# Manage this section without an editor: `workbench-mcp workspace|project|command`.
+# A running server reloads workspaces, projects and commands when this file changes.
 #
 # Commands: every workspace inherits the standard git rules, then the
 # top-level [[command]] rules below, then its own [[workspace.command]] rules.
@@ -27,8 +31,12 @@ mode = "read_only"                      # default for workspaces that set no mod
 
 [[workspace]]
 name = "personal"
+description = "My side projects"
 mode = "read_write"
-projects = ["~/code/api", "~/code/web"]
+projects = [
+  "~/code/api",
+  { name = "web", path = "~/code/web", description = "Next.js front end of api" },
+]
 
 [[workspace.command]]
 program = "cargo"
@@ -39,7 +47,6 @@ timeout_secs = 600
 
 [[workspace]]
 name = "client"
-mode = "read_only"
 projects = [{ name = "client-app", path = "~/work/app" }]
 exclude_commands = ["git"]
 

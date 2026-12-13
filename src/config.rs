@@ -1,17 +1,17 @@
 //! TOML configuration. Secrets live in `auth.toml`, not here.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Only read/search tools, and only commands whose rule is `read_only = true`.
+    #[default]
     ReadOnly,
     /// Read, edit/write files, and every allowlisted command.
     ReadWrite,
@@ -48,9 +48,6 @@ pub struct ServerConfig {
     pub public_url: String,
     /// Where `auth.toml`, `state.json`, `audit.log` and the kill-switch files live.
     pub data_dir: PathBuf,
-    /// Default mode of a workspace that sets none.
-    #[serde(default = "default_mode")]
-    pub mode: Mode,
     /// Refuse to bind a non-loopback address unless this is true.
     #[serde(default)]
     pub allow_non_loopback: bool,
@@ -194,13 +191,12 @@ impl Limits {
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceConfig {
     pub name: String,
-    #[serde(default)]
-    pub mode: Option<Mode>,
-    #[serde(default)]
-    pub projects: Vec<ProjectEntry>,
-    /// Old single-root form; `Config::finish` folds these into one workspace.
+    /// What the workspace is for, shown to agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<PathBuf>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub mode: Mode,
+    pub projects: Vec<ProjectEntry>,
     /// Programs dropped from the inherited rules.
     #[serde(default)]
     pub exclude_commands: Vec<String>,
@@ -220,6 +216,9 @@ pub enum ProjectEntry {
 pub struct Project {
     pub name: String,
     pub path: PathBuf,
+    /// What the project is, shown to agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl WorkspaceConfig {
@@ -232,17 +231,14 @@ impl WorkspaceConfig {
                 ProjectEntry::Path(path) => Project {
                     name: project_name(path),
                     path: path.clone(),
+                    description: None,
                 },
             })
             .collect()
     }
-
-    pub fn mode(&self, default: Mode) -> Mode {
-        self.mode.unwrap_or(default)
-    }
 }
 
-fn project_name(path: &Path) -> String {
+pub fn project_name(path: &Path) -> String {
     path.file_name()
         .map_or_else(|| "root".into(), |n| n.to_string_lossy().into_owned())
 }
@@ -632,9 +628,6 @@ pub fn context_name_ok(name: &str) -> bool {
 fn default_bind() -> SocketAddr {
     "127.0.0.1:8787".parse().unwrap()
 }
-fn default_mode() -> Mode {
-    Mode::ReadOnly
-}
 fn default_origins() -> Vec<String> {
     vec!["https://claude.ai".into()]
 }
@@ -679,49 +672,17 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Expand `~`, fold the old `[[workspace]] name/path` form into one
-    /// workspace "default", name every project, then validate.
+    /// Expand `~`, name every project, then validate.
     pub fn finish(&mut self) -> Result<()> {
         self.server.data_dir = expand(&self.server.data_dir);
-        let legacy = self.workspaces.iter().filter(|w| w.path.is_some()).count();
-        if legacy > 0 {
-            if legacy != self.workspaces.len()
-                || self.workspaces.iter().any(|w| {
-                    !w.projects.is_empty()
-                        || w.mode.is_some()
-                        || !w.commands.is_empty()
-                        || !w.exclude_commands.is_empty()
-                })
-            {
-                bail!("[[workspace]] uses either `projects` (current form) or only name/path (old form), not both");
-            }
-            let projects = self
-                .workspaces
-                .drain(..)
-                .map(|w| {
-                    ProjectEntry::Named(Project {
-                        name: w.name,
-                        path: w.path.unwrap_or_default(),
-                    })
-                })
-                .collect();
-            self.workspaces.push(WorkspaceConfig {
-                name: "default".into(),
-                mode: None,
-                projects,
-                path: None,
-                exclude_commands: vec![],
-                commands: vec![],
-            });
-        }
         for w in &mut self.workspaces {
             w.projects = w
                 .projects()
                 .into_iter()
                 .map(|p| {
                     ProjectEntry::Named(Project {
-                        name: p.name,
                         path: expand(&p.path),
+                        ..p
                     })
                 })
                 .collect();
@@ -750,16 +711,19 @@ impl Config {
         if self.workspaces.is_empty() {
             bail!("at least one [[workspace]] is required");
         }
-        let ok_name = |n: &str| {
-            !n.is_empty()
-                && n.len() <= 40
-                && n.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        let ok_desc = |what: &str, d: &Option<String>| match d {
+            Some(d) if d.chars().count() > MAX_DESCRIPTION || d.chars().any(char::is_control) => {
+                bail!(
+                    "{what}: description must be one line of at most {MAX_DESCRIPTION} characters"
+                )
+            }
+            _ => Ok(()),
         };
         let mut ws_names = std::collections::HashSet::new();
-        let mut project_names = std::collections::HashSet::new();
         for w in &self.workspaces {
-            if !ok_name(&w.name) || !ws_names.insert(&w.name) {
+            let mut project_names = std::collections::HashSet::new();
+            ok_desc(&format!("workspace '{}'", w.name), &w.description)?;
+            if !valid_name(&w.name) || !ws_names.insert(&w.name) {
                 bail!(
                     "workspace '{}': names must be unique and use letters, digits, '-', '_', '.'",
                     w.name
@@ -769,10 +733,11 @@ impl Config {
                 bail!("workspace '{}' has no projects", w.name);
             }
             for p in w.projects() {
-                if !ok_name(&p.name) || !project_names.insert(p.name.clone()) {
+                ok_desc(&format!("project '{}'", p.name), &p.description)?;
+                if !valid_name(&p.name) || !project_names.insert(p.name.clone()) {
                     bail!(
-                        "project '{}' (workspace '{}'): project names must be unique across \
-                         all workspaces and use letters, digits, '-', '_', '.'; \
+                        "project '{}' (workspace '{}'): project names must be unique in a \
+                         workspace and use letters, digits, '-', '_', '.'; \
                          give one a name: {{ name = \"x\", path = \"...\" }}",
                         p.name,
                         w.name
@@ -864,60 +829,14 @@ impl Config {
     }
 }
 
-/// A starter config written by `init`: one workspace with these projects.
-pub fn starter_config(
-    public_url: &str,
-    data_dir: &Path,
-    workspace: &str,
-    projects: &[PathBuf],
-) -> String {
-    let q = |v: &str| toml::Value::String(v.into()).to_string();
-    let mut s = String::new();
-    let _ = write!(
-        s,
-        "# workbench-mcp configuration. Every option: config.example.toml and docs/configuration.md.\n\n\
-         [server]\nbind = \"127.0.0.1:8787\"\npublic_url = {}\ndata_dir = {}\n\n\
-         # A connector is granted whole workspaces when you approve it. Paths look like\n\
-         # @project/src/main.rs; with one project, plain relative paths work.\n\
-         [[workspace]]\nname = {}\n\
-         # read_only: list/read/search + read-only commands. read_write: also edit files and run every allowed command.\n\
-         mode = \"read_only\"\nprojects = [\n",
-        q(public_url),
-        q(&data_dir.to_string_lossy()),
-        q(workspace)
-    );
-    let mut names: Vec<String> = vec![];
-    for p in projects {
-        let base = project_name(p);
-        let name = (1..)
-            .map(|k| {
-                if k == 1 {
-                    base.clone()
-                } else {
-                    format!("{base}{k}")
-                }
-            })
-            .find(|n| !names.contains(n))
-            .unwrap_or(base);
-        names.push(name.clone());
-        let _ = writeln!(
-            s,
-            "  {{ name = {}, path = {} }},",
-            q(&name),
-            q(&p.to_string_lossy())
-        );
-    }
-    s.push_str(
-        "]\n\
-         # The standard git rules are inherited (`workbench-mcp check` lists them).\n\
-         # exclude_commands = [\"git\"]\n\
-         # [[workspace.command]]\n\
-         # program = \"cargo\"\n\
-         # subcommands = [\"check\", \"build\", \"test\", \"clippy\", \"fmt\"]\n\
-         # deny_args = [\"--config\", \"-Z\"]\n\
-         # pass_env = [\"RUSTUP_HOME\", \"CARGO_HOME\"]\n",
-    );
-    s
+pub const MAX_DESCRIPTION: usize = 200;
+
+/// Workspace and project names: letters, digits, '-', '_', '.'; at most 40.
+pub fn valid_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 40
+        && n.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Rules every workspace inherits. Global git options (-c, -C, --git-dir…)
@@ -967,29 +886,12 @@ mod tests {
     }
 
     #[test]
-    fn old_workspace_form_becomes_one_workspace() {
-        let c = parse(
-            "[[workspace]]\nname='a'\npath='/tmp/a'\n[[workspace]]\nname='b'\npath='/tmp/b'\n",
-        )
-        .unwrap();
-        assert_eq!(c.workspaces.len(), 1);
-        assert_eq!(c.workspaces[0].name, "default");
-        let names: Vec<String> = c.workspaces[0]
-            .projects()
-            .into_iter()
-            .map(|p| p.name)
-            .collect();
-        assert_eq!(names, ["a", "b"]);
-        assert!(parse("[[workspace]]\nname='a'\npath='/tmp/a'\nprojects=['/tmp/b']\n").is_err());
-    }
-
-    #[test]
-    fn project_names_are_unique_across_workspaces() {
+    fn project_names_are_unique_per_workspace() {
         let two = "[[workspace]]\nname='w1'\nprojects=['/x/api']\n[[workspace]]\nname='w2'\nprojects=['/y/api']\n";
-        assert!(parse(two).is_err());
-        let named = two.replace("['/y/api']", "[{ name = 'api2', path = '/y/api' }]");
-        assert!(parse(&named).is_ok());
+        assert!(parse(two).is_ok());
+        assert!(parse("[[workspace]]\nname='w'\nprojects=['/x/api','/y/api']\n").is_err());
         assert!(parse("[[workspace]]\nname='w'\nprojects=[]\n").is_err());
+        assert!(parse("[[workspace]]\nname='w'\npath='/x'\nprojects=['/x']\n").is_err());
     }
 
     #[test]

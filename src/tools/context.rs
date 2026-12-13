@@ -190,15 +190,15 @@ impl<'a> Ctx<'a> {
             if let Some(rel) = rel {
                 let ok = self.user.is_match(&rel)
                     || (self.profile.claude_auto_memory && self.memory.is_match(&rel));
-                if !ok || self.app.view.guard.is_denied_rel(&rel) {
+                if !ok || self.app.ws.guard.is_denied_rel(&rel) {
                     return None;
                 }
                 return Some((self.label_home(&rel), canon, meta.len()));
             }
         }
         // Inside a workspace: the normal guard (deny list, protected dirs).
-        if self.app.view.guard.allowed_abs(&canon) {
-            return Some((self.app.view.guard.display_abs(&canon), canon, meta.len()));
+        if self.app.ws.guard.allowed_abs(&canon) {
+            return Some((self.app.ws.guard.display_abs(&canon), canon, meta.len()));
         }
         None
     }
@@ -257,7 +257,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn project_entries(&self, r: Resolved, out: &mut Vec<Entry>) -> Result<(), ToolError> {
-        let root = self.app.view.guard.roots()[r.root].1.clone();
+        let root = self.app.ws.guard.roots()[r.root].1.clone();
         let target = if r.abs.is_dir() {
             r.abs.clone()
         } else {
@@ -355,7 +355,7 @@ impl<'a> Ctx<'a> {
         }
         let rel = self
             .app
-            .view
+            .ws
             .guard
             .roots()
             .iter()
@@ -588,7 +588,7 @@ fn load_one(ctx: &Ctx, f: &str) -> ToolResult {
     } else if f.starts_with('/') {
         PathBuf::from(f)
     } else {
-        ctx.app.view.guard.resolve(f, Intent::Existing)?.abs
+        ctx.app.ws.guard.resolve(f, Intent::Existing)?.abs
     };
     let Some((label, abs, size)) = ctx.allowed(&p) else {
         return Err(ToolError::msg(

@@ -217,13 +217,13 @@ pub fn outline(app: &ToolCtx, a: OutlineArgs) -> ToolResult {
         let (re, code) = lang_for(file).ok_or_else(|| {
             ToolError::msg("no outline for this file type; use search or read_file")
         })?;
-        let text = super::fs::read_text_for_search(&app.view.guard, file, lim.max_file_bytes)
+        let text = super::fs::read_text_for_search(&app.ws.guard, file, lim.max_file_bytes)
             .ok_or_else(|| ToolError::msg("not readable here (binary, too large or hidden)"))?;
         let mut body = String::new();
         let (n, lines) = outline_text(re, code, &text, &mut body);
         let mut out = format!(
             "{} ({lines} lines, {n} symbols)\n",
-            app.view.guard.display_abs(file)
+            app.ws.guard.display_abs(file)
         );
         if cut_at_line(&mut body, budget) {
             body.push_str("[truncated; read_file the rest]\n");
@@ -257,7 +257,7 @@ pub fn outline(app: &ToolCtx, a: OutlineArgs) -> ToolResult {
             cut_short = true;
             break;
         }
-        let Some(text) = super::fs::read_text_for_search(&app.view.guard, p, lim.max_file_bytes)
+        let Some(text) = super::fs::read_text_for_search(&app.ws.guard, p, lim.max_file_bytes)
         else {
             continue;
         };
@@ -266,7 +266,7 @@ pub fn outline(app: &ToolCtx, a: OutlineArgs) -> ToolResult {
         if n == 0 {
             continue;
         }
-        let _ = writeln!(out, "{} ({lines} lines)", app.view.guard.display_abs(p));
+        let _ = writeln!(out, "{} ({lines} lines)", app.ws.guard.display_abs(p));
         for line in body.lines() {
             let _ = writeln!(out, "  {line}");
         }

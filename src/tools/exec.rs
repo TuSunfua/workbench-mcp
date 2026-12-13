@@ -31,6 +31,58 @@ struct Stream {
     total: usize,
 }
 
+impl Stream {
+    /// The captured output as text, terminal codes removed.
+    fn text(&self) -> String {
+        clean(&String::from_utf8_lossy(&self.buf))
+    }
+}
+
+/// Drop color and cursor escapes, and keep only the last state of a line
+/// redrawn with `\r` (progress bars), as a terminal would show it.
+fn clean(s: &str) -> String {
+    if !s.contains(['\x1b', '\r', '\x08']) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut line = 0;
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\x1b' => match it.next() {
+                Some('[') => {
+                    for c in it.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = it.next() {
+                        if c == '\x07' || (c == '\x1b' && it.next().is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' if it.peek() == Some(&'\n') => {}
+            '\r' => out.truncate(line),
+            '\x08' => {
+                if out.len() > line {
+                    out.pop();
+                }
+            }
+            '\n' => {
+                out.push('\n');
+                line = out.len();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 struct End {
     status: String,
     ok: bool,
@@ -91,10 +143,7 @@ impl Job {
     fn texts(&self) -> (String, String, bool) {
         let text = |m: &Mutex<Stream>| {
             let s = lock(m);
-            (
-                String::from_utf8_lossy(&s.buf).into_owned(),
-                s.total > s.buf.len(),
-            )
+            (s.text(), s.total > s.buf.len())
         };
         let ((o, oc), (e, ec)) = (text(&self.out), text(&self.err));
         (o, e, oc || ec)
@@ -135,6 +184,16 @@ impl Jobs {
         });
         g.1.push_back(Arc::clone(&job));
         job
+    }
+
+    /// This connection's jobs, newest first.
+    fn of(&self, owner: &str) -> Vec<Arc<Job>> {
+        let g = lock(&self.inner);
+        g.1.iter()
+            .rev()
+            .filter(|j| j.owner == owner)
+            .cloned()
+            .collect()
     }
 
     /// A job, only for the connection (token family) that started it.
@@ -280,20 +339,20 @@ fn wait_for(app: &ToolCtx, asked: Option<u64>) -> Duration {
 pub async fn run_command(app: &ToolCtx, a: RunArgs) -> ToolResult {
     let refuse = |e: String| ToolError::msg(format!("{e}. {ASK_OWNER}"));
     let cwd = app
-        .view
+        .ws
         .guard
         .resolve(a.cwd.as_deref().unwrap_or("."), Intent::Existing)?;
     if !cwd.abs.is_dir() {
         return Err(ToolError::msg("cwd is not a directory"));
     }
-    let ws = app.view.workspace(cwd.root);
+    let ws = &app.ws;
     let rule = ws
         .policy
         .check(ws.mode, &a.program, &a.args)
-        .map_err(|e| refuse(format!("workspace '{}': {e}", ws.name)))?
+        .map_err(refuse)?
         .clone();
     for arg in &a.args {
-        if let Err(e) = app.view.guard.check_arg_path(&cwd, arg) {
+        if let Err(e) = app.ws.guard.check_arg_path(&cwd, arg) {
             return Err(refuse(format!("argument '{arg}': {e}")));
         }
     }
@@ -438,7 +497,7 @@ fn render(app: &ToolCtx, job: &Job) -> ToolResult {
     let (stdout, stderr, capped) = job.texts();
     let end = job.end.get();
     let mut text = match end {
-        Some(e) => format!("{} ({}, {:.2}s)\n", job.title, e.status, e.secs),
+        Some(e) => format!("({}, {:.2}s)\n", e.status, e.secs),
         None => format!(
             "{} (running {}s, id={})\n",
             job.title,
@@ -549,7 +608,8 @@ fn shell_quote(args: &[String]) -> String {
 
 #[derive(Deserialize)]
 pub struct ReadOutputArgs {
-    id: u64,
+    #[serde(default)]
+    id: Option<u64>,
     #[serde(default)]
     stream: Option<String>,
     #[serde(default)]
@@ -565,9 +625,12 @@ pub struct ReadOutputArgs {
 /// Follow up on a command: wait for it (or stop it), then show its result,
 /// or with `offset` one page of a stream.
 pub async fn read_output(app: &ToolCtx, a: ReadOutputArgs) -> ToolResult {
+    let Some(id) = a.id else {
+        return Ok(list_jobs(app));
+    };
     let job = app
         .jobs
-        .get(a.id, &app.family)
+        .get(id, &app.family)
         .ok_or_else(|| ToolError::msg("unknown output id (only recent outputs are kept)"))?;
     if a.stop && job.running() {
         job.stop.notify_one();
@@ -582,8 +645,7 @@ pub async fn read_output(app: &ToolCtx, a: ReadOutputArgs) -> ToolResult {
     let limit = a.limit.unwrap_or(max).clamp(100, max);
     let stderr = matches!(a.stream.as_deref(), Some("stderr"));
     let (chunk, start, total) = {
-        let st = lock(job.stream(stderr));
-        let s = String::from_utf8_lossy(&st.buf);
+        let s = lock(job.stream(stderr)).text();
         let start = ceil_boundary(&s, offset.min(s.len()));
         let end = floor_boundary(&s, start.saturating_add(limit).min(s.len()));
         (s[start..end].to_string(), start, s.len())
@@ -599,9 +661,35 @@ pub async fn read_output(app: &ToolCtx, a: ReadOutputArgs) -> ToolResult {
     Ok(s)
 }
 
+/// This connection's recent commands, e.g. to find one again after a lost reply.
+fn list_jobs(app: &ToolCtx) -> String {
+    let jobs = app.jobs.of(&app.family);
+    if jobs.is_empty() {
+        return "no recent commands".into();
+    }
+    let mut s = String::new();
+    for j in jobs.iter().take(20) {
+        let state = match j.end.get() {
+            Some(e) => format!("{}, {:.0}s", e.status, e.secs),
+            None => format!("running {}s", j.started.elapsed().as_secs()),
+        };
+        let _ = writeln!(s, "id={} {} ({state})", j.id, j.title);
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_codes_are_cleaned() {
+        assert_eq!(clean("plain\n"), "plain\n");
+        assert_eq!(clean("\x1b[1;32mok\x1b[0m done\r\n"), "ok done\n");
+        assert_eq!(clean("10%\r50%\r100%\nnext"), "100%\nnext");
+        assert_eq!(clean("\x1b]0;title\x07x\x1b[2K\ry"), "y");
+        assert_eq!(clean("ab\x08c"), "ac");
+    }
 
     fn done(jobs: &Jobs, text: &str) -> u64 {
         let j = jobs.add("t".into(), 1 << 20, "o");

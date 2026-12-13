@@ -53,45 +53,66 @@ impl CommandPolicy {
         if args.iter().any(|a| a.contains('\0')) || program.contains('\0') {
             return Err("arguments may not contain NUL".into());
         }
-        let candidates: Vec<&CompiledRule> = self
+        let rules: Vec<&CompiledRule> = self
             .rules
             .iter()
             .filter(|r| r.rule.program == program)
             .collect();
-        if candidates.is_empty() {
+        if rules.is_empty() {
             return Err(format!(
-                "program '{program}' is not allowlisted (allowed: {})",
+                "'{program}' is not allowed in this workspace (allowed: {})",
                 self.summary_programs(mode)
             ));
         }
-        let mut last_err = String::new();
-        for c in candidates {
-            if mode == Mode::ReadOnly && !c.rule.read_only {
-                last_err = "read_only workspace: only read-only commands run here".into();
-                continue;
-            }
-            if !c.rule.subcommands.is_empty() {
-                match args.first() {
-                    Some(sc) if c.rule.subcommands.iter().any(|s| s == sc) => {}
-                    _ => {
-                        last_err = format!(
-                            "first argument must be one of: {}",
-                            c.rule.subcommands.join(", ")
-                        );
-                        continue;
-                    }
-                }
-            }
-            if let Some(bad) = args
-                .iter()
-                .find(|a| denied(&c.rule.deny_args, &c.rule.value_flags, a))
-            {
-                last_err = format!("argument '{bad}' is not allowed");
-                continue;
-            }
-            return Ok(c);
+        let runnable: Vec<&CompiledRule> = rules
+            .iter()
+            .copied()
+            .filter(|r| mode == Mode::ReadWrite || r.rule.read_only)
+            .collect();
+        if runnable.is_empty() {
+            return Err(format!(
+                "'{program}' only runs in read_write workspaces; this one is read_only"
+            ));
         }
-        Err(last_err)
+        let first = args.first().map(String::as_str);
+        let fits = |r: &&CompiledRule| {
+            r.rule.subcommands.is_empty()
+                || first.is_some_and(|a| r.rule.subcommands.iter().any(|s| s == a))
+        };
+        let matching: Vec<&CompiledRule> = runnable.iter().copied().filter(fits).collect();
+        if matching.is_empty() {
+            let mut subs: Vec<&str> = runnable
+                .iter()
+                .flat_map(|r| r.rule.subcommands.iter().map(String::as_str))
+                .collect();
+            subs.dedup();
+            let mut e = format!(
+                "'{program} {}' is not allowed; first argument one of: {}",
+                first.unwrap_or(""),
+                subs.join(", ")
+            );
+            if rules.iter().any(fits) {
+                e.push_str(&format!(
+                    " ('{}' needs a read_write workspace)",
+                    first.unwrap_or("")
+                ));
+            }
+            return Err(e);
+        }
+        let mut bad = None;
+        for r in matching {
+            match args
+                .iter()
+                .find(|a| denied(&r.rule.deny_args, &r.rule.value_flags, a))
+            {
+                None => return Ok(r),
+                Some(a) => bad = bad.or(Some(a)),
+            }
+        }
+        Err(format!(
+            "argument '{}' is not allowed for {program}",
+            bad.map_or("", String::as_str)
+        ))
     }
 
     pub fn summary_programs(&self, mode: Mode) -> String {
@@ -219,7 +240,12 @@ mod tests {
         assert!(p
             .check(Mode::ReadWrite, "git", &a(&["commit", "-m", "x"]))
             .is_ok());
-        assert!(p.check(Mode::ReadWrite, "git", &a(&["push"])).is_err());
+        let e = p.check(Mode::ReadWrite, "git", &a(&["push"])).unwrap_err();
+        assert!(e.contains("status") && e.contains("commit"), "{e}");
+        let e = p
+            .check(Mode::ReadOnly, "git", &a(&["add", "x"]))
+            .unwrap_err();
+        assert!(e.contains("needs a read_write workspace"), "{e}");
         assert!(p
             .check(Mode::ReadOnly, "git", &a(&["-c", "core.pager=sh", "log"]))
             .is_err());
@@ -296,7 +322,7 @@ mod tests {
         let e = p
             .check(Mode::ReadWrite, "bash", &a(&["-c", "id"]))
             .unwrap_err();
-        assert!(e.contains("not allowlisted"));
+        assert!(e.contains("not allowed in this workspace"), "{e}");
         assert!(p.check(Mode::ReadWrite, "git\0", &[]).is_err());
     }
 }

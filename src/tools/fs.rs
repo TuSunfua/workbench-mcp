@@ -56,10 +56,10 @@ pub fn list_dir(app: &ToolCtx, a: ListArgs) -> ToolResult {
     for entry in walker.flatten() {
         let p = entry.path();
         if entry.depth() == 0 {
-            let _ = writeln!(out, "{}/", app.view.guard.display_abs(p));
+            let _ = writeln!(out, "{}/", app.ws.guard.display_abs(p));
             continue;
         }
-        if !app.view.guard.allowed_abs(p) {
+        if !app.ws.guard.allowed_abs(p) {
             continue;
         }
         total += 1;
@@ -110,7 +110,7 @@ fn d_true() -> bool {
 }
 
 pub fn read_file(app: &ToolCtx, a: ReadArgs) -> ToolResult {
-    let r = app.view.guard.resolve(&a.path, Intent::Existing)?;
+    let r = app.ws.guard.resolve(&a.path, Intent::Existing)?;
     // O_NONBLOCK so a FIFO cannot hang the call at open(); regular files
     // ignore the flag. The type check then runs on the opened file itself.
     let mut f = std::fs::OpenOptions::new()
@@ -202,14 +202,14 @@ pub fn read_file(app: &ToolCtx, a: ReadArgs) -> ToolResult {
     if last_shown == 0 {
         return Ok(format!(
             "{} has {} lines; offset {} is past the end",
-            r.display(&app.view.guard),
+            r.display(&app.ws.guard),
             total,
             offset
         ));
     }
     let mut out = format!(
         "{} lines {}-{} of {}{}\n",
-        r.display(&app.view.guard),
+        r.display(&app.ws.guard),
         offset,
         last_shown,
         total,
@@ -255,7 +255,7 @@ pub fn find_files(app: &ToolCtx, a: FindArgs) -> ToolResult {
         if rel.as_os_str().is_empty() || !glob.is_match(rel) {
             continue;
         }
-        if !app.view.guard.allowed_abs(p) {
+        if !app.ws.guard.allowed_abs(p) {
             continue;
         }
         if n >= max {
@@ -263,7 +263,7 @@ pub fn find_files(app: &ToolCtx, a: FindArgs) -> ToolResult {
             break;
         }
         n += 1;
-        out.push_str(&app.view.guard.display_abs(p));
+        out.push_str(&app.ws.guard.display_abs(p));
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             out.push('/');
         }
@@ -319,8 +319,8 @@ pub fn edit_file(app: &ToolCtx, mut a: EditArgs) -> ToolResult {
     if a.edits.is_empty() {
         return Err(ToolError::msg("give old_string/new_string or edits"));
     }
-    let r = app.view.guard.resolve(&a.path, Intent::Existing)?;
-    app.view.guard.check_write(r.root)?;
+    let r = app.ws.guard.resolve(&a.path, Intent::Existing)?;
+    app.ws.guard.check_write()?;
     let meta = std::fs::metadata(&r.abs).map_err(ToolError::io)?;
     if !meta.is_file() {
         return Err(ToolError::msg("not a regular file"));
@@ -387,7 +387,7 @@ pub fn edit_file(app: &ToolCtx, mut a: EditArgs) -> ToolResult {
     let after = text.lines().count();
     Ok(format!(
         "edited {}: {} replacement(s), lines {} -> {} sha256={}",
-        r.display(&app.view.guard),
+        r.display(&app.ws.guard),
         replaced,
         before,
         after,
@@ -407,8 +407,8 @@ pub fn write_file(app: &ToolCtx, a: WriteArgs) -> ToolResult {
     if a.content.len() > app.cfg.limits.max_write_bytes {
         return Err(ToolError::msg("content exceeds max_write_bytes"));
     }
-    let r = app.view.guard.resolve(&a.path, Intent::Create)?;
-    app.view.guard.check_write(r.root)?;
+    let r = app.ws.guard.resolve(&a.path, Intent::Create)?;
+    app.ws.guard.check_write()?;
     let existing = std::fs::symlink_metadata(&r.abs).ok();
     if let Some(m) = &existing {
         if !m.is_file() {
@@ -425,7 +425,7 @@ pub fn write_file(app: &ToolCtx, a: WriteArgs) -> ToolResult {
         // Re-check after creating directories (a racing symlink would show up here).
         let canon = std::fs::canonicalize(parent).map_err(ToolError::io)?;
         if !app
-            .view
+            .ws
             .guard
             .allowed_abs(&canon.join(r.abs.file_name().unwrap_or_default()))
         {
@@ -440,7 +440,7 @@ pub fn write_file(app: &ToolCtx, a: WriteArgs) -> ToolResult {
         } else {
             "created"
         },
-        r.display(&app.view.guard),
+        r.display(&app.ws.guard),
         a.content.lines().count(),
         human_size(a.content.len() as u64)
     ))
@@ -577,9 +577,9 @@ pub fn file_info(app: &ToolCtx, a: FileInfoArgs) -> ToolResult {
     };
     let mut out = String::new();
     for p in &a.paths {
-        let line = match app.view.guard.resolve(p, Intent::Existing) {
+        let line = match app.ws.guard.resolve(p, Intent::Existing) {
             Ok(r) => {
-                let shown = r.display(&app.view.guard);
+                let shown = r.display(&app.ws.guard);
                 match std::fs::metadata(&r.abs) {
                     Ok(m) if m.is_dir() => format!("dir          {:>8} {} {shown}/", "", mtime(&m)),
                     Ok(m) if m.is_file() && m.len() <= app.cfg.limits.max_file_bytes => {

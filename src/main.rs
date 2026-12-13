@@ -1,13 +1,16 @@
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
-use workbench_mcp::config::{self, Config};
+use workbench_mcp::admin::{mode_str, ConfigDoc, Removed};
+use workbench_mcp::config::{self, CommandRule, Config, Mode};
 use workbench_mcp::oauth::secrets::{self, AuthFile, Secrets};
 use workbench_mcp::server::{self, AppState};
+use workbench_mcp::ui;
 use workbench_mcp::util;
+use workbench_mcp::workspace::{Workspace, Workspaces};
 
 #[derive(Parser)]
 #[command(
@@ -31,8 +34,11 @@ enum Cmd {
         #[arg(long)]
         public_url: Option<String>,
         /// Name of the first workspace.
-        #[arg(long, default_value = "default")]
+        #[arg(long, default_value = "main")]
         workspace: String,
+        /// Mode of the first workspace.
+        #[arg(long, value_parser = parse_mode, default_value = "read_only")]
+        mode: Mode,
         /// A folder agents may work in (a project). Repeat for more.
         #[arg(long)]
         project: Vec<PathBuf>,
@@ -43,6 +49,21 @@ enum Cmd {
     Serve,
     /// Check the config and print the connector URL, workspaces, commands and limits.
     Check,
+    /// List, show, add, change or remove workspaces.
+    Workspace {
+        #[command(subcommand)]
+        cmd: WorkspaceCmd,
+    },
+    /// Add, change or remove a workspace's projects.
+    Project {
+        #[command(subcommand)]
+        cmd: ProjectCmd,
+    },
+    /// Allow or stop allowing a program, in one workspace or in all.
+    Command {
+        #[command(subcommand)]
+        cmd: CommandCmd,
+    },
     /// Set a new owner password and a new TOTP secret.
     Passwd {
         #[command(flatten)]
@@ -74,6 +95,117 @@ struct LoginArgs {
     password_stdin: bool,
 }
 
+fn parse_mode(s: &str) -> Result<Mode, String> {
+    match s {
+        "read_only" | "read-only" | "ro" => Ok(Mode::ReadOnly),
+        "read_write" | "read-write" | "rw" => Ok(Mode::ReadWrite),
+        _ => Err("read_only or read_write".into()),
+    }
+}
+
+/// Changes are written to the config file, comments kept; a running server
+/// picks them up by itself.
+#[derive(Subcommand)]
+enum WorkspaceCmd {
+    /// Every workspace: mode, projects, programs.
+    List,
+    /// One workspace with each program's allowed subcommands.
+    Show {
+        name: String,
+    },
+    Add {
+        name: String,
+        #[arg(long, value_parser = parse_mode, default_value = "read_only")]
+        mode: Mode,
+        /// One line shown to agents.
+        #[arg(long)]
+        description: Option<String>,
+        /// A folder to add as a project. Repeat for more.
+        #[arg(long = "project", required = true)]
+        projects: Vec<PathBuf>,
+    },
+    /// Change mode, description ("" clears it) or name.
+    Set {
+        name: String,
+        #[arg(long, value_parser = parse_mode)]
+        mode: Option<Mode>,
+        #[arg(long)]
+        description: Option<String>,
+        /// New name. Connectors granted the old name must connect again.
+        #[arg(long = "rename")]
+        rename: Option<String>,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectCmd {
+    Add {
+        workspace: String,
+        path: PathBuf,
+        /// Default: the folder's name.
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Change description ("" clears it) or name.
+    Set {
+        workspace: String,
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long = "rename")]
+        rename: Option<String>,
+    },
+    Remove {
+        workspace: String,
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CommandCmd {
+    /// Allow a program (replaces its rules at that level). Without
+    /// --workspace it is allowed in every workspace.
+    Add {
+        program: String,
+        #[arg(short, long)]
+        workspace: Option<String>,
+        /// Allowed first arguments (subcommands); none = any.
+        #[arg(long = "sub", value_delimiter = ',')]
+        subcommands: Vec<String>,
+        /// Refused arguments, e.g. --config or -c.
+        #[arg(long = "deny", value_delimiter = ',', allow_hyphen_values = true)]
+        deny_args: Vec<String>,
+        /// Short options that take a value, for reading bundles like -mfoo.
+        #[arg(long = "value-flag", value_delimiter = ',', allow_hyphen_values = true)]
+        value_flags: Vec<String>,
+        /// Also runs in read_only workspaces.
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long = "timeout")]
+        timeout_secs: Option<u64>,
+        /// KEY=VALUE set for the program. Repeat for more.
+        #[arg(long)]
+        env: Vec<String>,
+        /// Variables passed through from the server's environment.
+        #[arg(long = "pass-env", value_delimiter = ',')]
+        pass_env: Vec<String>,
+        /// Absolute path of the executable (default: found on PATH).
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Stop allowing a program in a workspace (or remove its shared rules).
+    Remove {
+        program: String,
+        #[arg(short, long)]
+        workspace: Option<String>,
+    },
+}
+
 #[derive(Subcommand)]
 enum ConnectorsCmd {
     /// One line per connector: id, name, granted workspaces.
@@ -103,13 +235,7 @@ enum MemoryCmd {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "workbench_mcp=info".into()),
-        )
-        .with_target(false)
-        .init();
+    ui::init_logging();
     let cli = Cli::parse();
     let config_path = cli
         .config
@@ -120,9 +246,13 @@ fn main() -> Result<()> {
         Cmd::Init {
             public_url,
             workspace,
+            mode,
             project,
             login,
-        } => init(&config_path, public_url, &workspace, project, &login),
+        } => init(&config_path, public_url, &workspace, mode, project, &login),
+        Cmd::Workspace { cmd } => workspace_cmd(&config_path, cmd),
+        Cmd::Project { cmd } => project_cmd(&config_path, cmd),
+        Cmd::Command { cmd } => command_cmd(&config_path, cmd),
         Cmd::Passwd { login } => {
             let cfg = Config::load(&config_path)?;
             set_login(&cfg, &login)?;
@@ -149,21 +279,25 @@ fn main() -> Result<()> {
             let secrets = Secrets::load(&server::auth_file(&cfg.server.data_dir))?;
             let totp = secrets.totp_enabled();
             let app = AppState::new(cfg, secrets, Some(&config_path), false)?;
-            println!("config OK: {}", config_path.display());
-            println!("Connector URL: {}", app.cfg.resource_url());
-            println!("TOTP: {}", if totp { "on" } else { "off" });
+            ui::ok(&format!("config OK: {}", config_path.display()));
+            println!(
+                "{} {}",
+                ui::dim("Connector URL"),
+                ui::bold(&app.cfg.resource_url())
+            );
+            println!(
+                "{} {}",
+                ui::dim("TOTP         "),
+                if totp { "on" } else { "off" }
+            );
             if app.is_disabled() {
-                println!("LOCKED: every request is refused until `workbench-mcp unlock`");
+                ui::note("LOCKED: every request is refused until `workbench-mcp unlock`");
             }
-            let names: Vec<String> = app
-                .workspaces
-                .all()
-                .iter()
-                .map(|w| w.name.clone())
-                .collect();
-            if let Some(view) = app.workspaces.view(&names) {
-                print!("{}", workbench_mcp::tools::server_info(&app, &view));
+            println!();
+            for w in app.workspaces.all().iter() {
+                print_workspace(w, false);
             }
+            print!("{}", ui::dim(&app.cfg.limits.summary()));
             Ok(())
         }
         Cmd::Connectors { cmd } => {
@@ -317,13 +451,13 @@ fn read_password(from_stdin: bool) -> Result<String> {
 }
 
 fn init(
-    config_path: &PathBuf,
+    config_path: &Path,
     public_url: Option<String>,
     workspace: &str,
+    mode: Mode,
     projects: Vec<PathBuf>,
     login: &LoginArgs,
 ) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     if !config_path.exists() {
         let Some(url) = public_url else {
             bail!("no config yet: pass --public-url https://workbench.your-domain.com and --project /path/to/code");
@@ -331,25 +465,15 @@ fn init(
         if projects.is_empty() {
             bail!("pass at least one --project /path/to/code");
         }
-        let projects: Vec<PathBuf> = projects
-            .iter()
-            .map(|w| {
-                std::fs::canonicalize(config::expand(w)).with_context(|| format!("{}", w.display()))
-            })
-            .collect::<Result<_>>()?;
-        let dd = config::default_data_dir();
-        if let Some(parent) = config_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let text = config::starter_config(&url, &dd, workspace, &projects);
-        std::fs::write(config_path, text)?;
-        std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600))?;
-        println!("wrote {}", config_path.display());
+        let mut doc = ConfigDoc::create(config_path, &url, &config::default_data_dir());
+        doc.add_workspace(workspace, Some(mode), None, &projects)?;
+        doc.save()?;
+        ui::ok(&format!("wrote {}", config_path.display()));
     } else if public_url.is_some() || !projects.is_empty() {
-        println!(
-            "{} exists; --public-url/--project ignored (edit the file instead)",
+        ui::note(&format!(
+            "{} exists; --public-url/--project ignored (see `workbench-mcp workspace --help`)",
             config_path.display()
-        );
+        ));
     }
     let cfg = Config::load(config_path)?;
     if server::auth_file(&cfg.server.data_dir).exists() {
@@ -357,9 +481,195 @@ fn init(
     } else {
         set_login(&cfg, login)?;
     }
-    println!("\nNext: `workbench-mcp check`, then `workbench-mcp serve`.");
-    println!("Connector URL: {}", cfg.resource_url());
+    println!(
+        "\nNext: `workbench-mcp check`, then `workbench-mcp serve`.\nConnector URL: {}",
+        ui::bold(&cfg.resource_url())
+    );
     Ok(())
+}
+
+/// A workspace as a short block; `full` lists each program's subcommands.
+fn print_workspace(w: &Workspace, full: bool) {
+    let mode = mode_str(w.mode);
+    let mode = if w.writable() {
+        ui::green(mode)
+    } else {
+        ui::cyan(mode)
+    };
+    let desc = w
+        .description
+        .as_deref()
+        .map(|d| format!("  {d}"))
+        .unwrap_or_default();
+    println!("{}  {mode}{}", ui::bold(&w.name), ui::dim(&desc));
+    let width = w.projects.iter().map(|p| p.name.len()).max().unwrap_or(0) + 1;
+    for p in &w.projects {
+        let desc = p
+            .description
+            .as_deref()
+            .map(|d| format!("  {d}"))
+            .unwrap_or_default();
+        println!(
+            "  {:<width$}  {:<9} {}{}",
+            format!("@{}", p.name),
+            p.kind,
+            ui::dim(&p.path.display().to_string()),
+            desc,
+            width = width
+        );
+    }
+    if full {
+        print!("{}", w.policy.describe(w.mode));
+    } else {
+        println!(
+            "  {} {}",
+            ui::dim("run:"),
+            w.policy.summary_programs(w.mode)
+        );
+    }
+    println!();
+}
+
+fn saved(doc: &ConfigDoc, what: &str) -> Result<()> {
+    doc.save()?;
+    ui::ok(what);
+    Ok(())
+}
+
+fn workspace_cmd(path: &Path, cmd: WorkspaceCmd) -> Result<()> {
+    match cmd {
+        WorkspaceCmd::List | WorkspaceCmd::Show { .. } => {
+            let cfg = Config::load(path)?;
+            let all = Workspaces::new(&cfg, None)?.all();
+            match cmd {
+                WorkspaceCmd::Show { name } => {
+                    let w = all.iter().find(|w| w.name == name).with_context(|| {
+                        format!("no workspace '{name}'; see `workbench-mcp workspace list`")
+                    })?;
+                    print_workspace(w, true);
+                }
+                _ => all.iter().for_each(|w| print_workspace(w, false)),
+            }
+            Ok(())
+        }
+        WorkspaceCmd::Add {
+            name,
+            mode,
+            description,
+            projects,
+        } => {
+            let mut doc = ConfigDoc::open(path)?;
+            doc.add_workspace(&name, Some(mode), description.as_deref(), &projects)?;
+            saved(
+                &doc,
+                &format!("added workspace '{name}'; tick it when you approve a connector"),
+            )
+        }
+        WorkspaceCmd::Set {
+            name,
+            mode,
+            description,
+            rename,
+        } => {
+            let mut doc = ConfigDoc::open(path)?;
+            doc.set_workspace(&name, rename.as_deref(), mode, description.as_deref())?;
+            saved(&doc, &format!("updated workspace '{name}'"))?;
+            if let Some(n) = rename.filter(|n| *n != name) {
+                ui::note(&format!(
+                    "connectors granted '{name}' must connect again to use '{n}'"
+                ));
+            }
+            Ok(())
+        }
+        WorkspaceCmd::Remove { name } => {
+            let mut doc = ConfigDoc::open(path)?;
+            doc.remove_workspace(&name)?;
+            saved(&doc, &format!("removed workspace '{name}'"))
+        }
+    }
+}
+
+fn project_cmd(path: &Path, cmd: ProjectCmd) -> Result<()> {
+    let mut doc = ConfigDoc::open(path)?;
+    let msg = match cmd {
+        ProjectCmd::Add {
+            workspace,
+            path,
+            name,
+            description,
+        } => {
+            let n = doc.add_project(&workspace, &path, name.as_deref(), description.as_deref())?;
+            format!("added @{n} to '{workspace}'")
+        }
+        ProjectCmd::Set {
+            workspace,
+            name,
+            description,
+            rename,
+        } => {
+            doc.set_project(&workspace, &name, rename.as_deref(), description.as_deref())?;
+            format!("updated @{name} in '{workspace}'")
+        }
+        ProjectCmd::Remove { workspace, name } => {
+            doc.remove_project(&workspace, &name)?;
+            format!("removed @{name} from '{workspace}'")
+        }
+    };
+    saved(&doc, &msg)
+}
+
+fn command_cmd(path: &Path, cmd: CommandCmd) -> Result<()> {
+    let mut doc = ConfigDoc::open(path)?;
+    let msg = match cmd {
+        CommandCmd::Add {
+            program,
+            workspace,
+            subcommands,
+            deny_args,
+            value_flags,
+            read_only,
+            timeout_secs,
+            env,
+            pass_env,
+            path,
+        } => {
+            let env = env
+                .iter()
+                .map(|kv| {
+                    kv.split_once('=')
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .with_context(|| format!("--env {kv}: use KEY=VALUE"))
+                })
+                .collect::<Result<_>>()?;
+            let rule = CommandRule {
+                program: program.clone(),
+                path,
+                subcommands,
+                deny_args,
+                value_flags,
+                read_only,
+                timeout_secs,
+                env,
+                pass_env,
+            };
+            doc.add_command(workspace.as_deref(), &rule)?;
+            match workspace {
+                Some(w) => format!("{program} allowed in '{w}'"),
+                None => format!("{program} allowed in every workspace"),
+            }
+        }
+        CommandCmd::Remove { program, workspace } => {
+            let how = doc.remove_command(workspace.as_deref(), &program)?;
+            let w = workspace.as_deref().unwrap_or("every workspace");
+            match how {
+                Removed::Rules => format!("removed the rules for {program} in {w}"),
+                Removed::Excluded | Removed::RulesAndExcluded => {
+                    format!("{program} no longer allowed in '{w}' (excluded from inherited rules)")
+                }
+            }
+        }
+    };
+    saved(&doc, &msg)
 }
 
 /// Ask for the owner password, make a TOTP secret and write auth.toml.

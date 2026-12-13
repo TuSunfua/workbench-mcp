@@ -6,6 +6,7 @@ compile_error!(
     "workbench-mcp currently supports Linux only (process groups, O_NOFOLLOW, systemd)."
 );
 
+pub mod admin;
 pub mod audit;
 pub mod config;
 pub mod mcp;
@@ -15,5 +16,6 @@ pub mod policy;
 pub mod ratelimit;
 pub mod server;
 pub mod tools;
+pub mod ui;
 pub mod util;
 pub mod workspace;

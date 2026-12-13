@@ -15,17 +15,27 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::Mode;
 use crate::policy::path::{Intent, PathError, Resolved};
 use crate::server::{App, AppState};
-use crate::workspace::View;
+use crate::workspace::Workspace;
 
-/// One tool call: the server, the caller's view of its granted workspaces,
-/// and who is calling.
+/// One MCP request: who calls, the workspaces its approval granted, and the
+/// one its session works in (set when only one is granted or once picked).
+#[derive(Clone)]
+pub struct Caller {
+    pub app: App,
+    pub client_id: String,
+    pub family: String,
+    pub sid: Option<String>,
+    pub granted: Vec<Arc<Workspace>>,
+    pub ws: Option<Arc<Workspace>>,
+}
+
+/// One tool call in the session's workspace.
 #[derive(Clone)]
 pub struct ToolCtx {
     pub app: App,
-    pub view: Arc<View>,
+    pub ws: Arc<Workspace>,
     pub client_id: String,
     /// Token family (one approval); jobs are scoped to it.
     pub family: String,
@@ -80,8 +90,15 @@ const DEFS: &[Def] = &[
         name: "server_info",
         write: false,
         destructive: false,
-        desc: "Your workspaces: their projects (@name = path), mode and allowed commands; limits.",
+        desc: "This session's workspace: projects (@name = path), mode, allowed commands with subcommands; limits.",
         schema: || json!({"type":"object","properties":{}}),
+    },
+    Def {
+        name: "use_workspace",
+        write: false,
+        destructive: false,
+        desc: "Pick the workspace this session works in, before other tools. Fixed for the session.",
+        schema: || json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}),
     },
     Def {
         name: "agent_context",
@@ -239,8 +256,8 @@ const DEFS: &[Def] = &[
         name: "read_output",
         write: false,
         destructive: false,
-        desc: "Wait for (wait_secs), stop, or page (offset/limit) a run_command by id.",
-        schema: || json!({"type":"object","required":["id"],"properties":{
+        desc: "Wait for (wait_secs), stop, or page (offset/limit) a run_command by id. No id: list your recent commands.",
+        schema: || json!({"type":"object","properties":{
             "id":{"type":"integer"},
             "wait_secs":{"type":"integer"},
             "stop":{"type":"boolean"},
@@ -250,19 +267,26 @@ const DEFS: &[Def] = &[
     },
 ];
 
-fn available(def: &Def, app: &AppState, view: &View) -> bool {
+/// Is the tool usable by this caller: in its workspace, or, before one is
+/// picked, in any granted workspace.
+fn available(def: &Def, c: &Caller) -> bool {
+    let any = |f: fn(&Workspace) -> bool| match &c.ws {
+        Some(w) => f(w),
+        None => c.granted.iter().any(|w| f(w)),
+    };
     match def.name {
-        "run_command" | "read_output" => view.any_commands(),
-        "agent_context" => app.cfg.context.enabled,
-        "session_memory" => app.cfg.memory.enabled,
-        _ => !def.write || view.any_writable(),
+        "use_workspace" => c.granted.len() > 1,
+        "run_command" | "read_output" => any(Workspace::has_commands),
+        "agent_context" => c.app.cfg.context.enabled,
+        "session_memory" => c.app.cfg.memory.enabled,
+        _ => !def.write || any(Workspace::writable),
     }
 }
 
-pub fn list(app: &AppState, view: &View) -> Value {
+pub fn list(c: &Caller) -> Value {
     let tools: Vec<Value> = DEFS
         .iter()
-        .filter(|d| available(d, app, view))
+        .filter(|d| available(d, c))
         .map(|d| {
             // Only hints that differ from the MCP defaults (readOnly=false,
             // destructive=true, openWorld=true), to keep tools/list small.
@@ -299,7 +323,7 @@ pub(crate) struct Scope(pub Vec<Resolved>);
 
 impl Scope {
     pub fn new(app: &ToolCtx, path: &str) -> Result<Self, ToolError> {
-        let roots = app.view.guard.roots();
+        let roots = app.ws.guard.roots();
         if roots.len() > 1 && matches!(path.trim(), "" | "." | "./") {
             let outer = |r: &Path| !roots.iter().any(|(_, o)| o != r && r.starts_with(o));
             return Ok(Self(
@@ -315,10 +339,7 @@ impl Scope {
                     .collect(),
             ));
         }
-        Ok(Self(vec![app
-            .view
-            .guard
-            .resolve(path, Intent::Existing)?]))
+        Ok(Self(vec![app.ws.guard.resolve(path, Intent::Existing)?]))
     }
 
     /// The path itself, when the scope is one path.
@@ -360,46 +381,65 @@ fn glob_filter(
     })
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UseArgs {
+    name: String,
+}
+
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     serde_json::from_value(args).map_err(|e| ToolError::msg(format!("invalid arguments: {e}")))
 }
 
-pub fn server_info(app: &AppState, view: &View) -> String {
-    let mut s = String::from("workbench-mcp ");
-    s.push_str(env!("CARGO_PKG_VERSION"));
-    s.push_str(
-        "\nPaths: '@project/path'; a relative path goes to the project that has it \
-         (with one project, to that project). A command's cwd picks the workspace whose rules apply.\n",
-    );
-    for w in &view.workspaces {
-        let mode = match w.mode {
-            Mode::ReadOnly => "read_only",
-            Mode::ReadWrite => "read_write",
-        };
-        let _ = writeln!(s, "workspace {} ({mode}):", w.name);
-        for (n, p) in &w.projects {
-            let _ = writeln!(s, "  @{n} = {}", p.display());
-        }
-        s.push_str("  commands:\n");
-        for line in w.policy.describe(w.mode).lines() {
-            let _ = writeln!(s, "  {line}");
-        }
+/// The paths rule for a workspace, one line.
+pub fn paths_rule(w: &Workspace) -> String {
+    match w.projects.as_slice() {
+        [p] => format!("Paths are relative to @{} (or @{}/path).", p.name, p.name),
+        _ => "Paths: '@project/path'; a relative path goes to the project that has it.".into(),
     }
-    s.push_str(&app.cfg.limits.summary());
+}
+
+/// What to tell an agent before it has picked a workspace.
+pub fn pick_hint(c: &Caller) -> String {
+    let mut s = String::from(
+        "Pick the workspace for this task with use_workspace before other tools; \
+         it stays fixed for this session:\n",
+    );
+    for w in &c.granted {
+        s.push_str(&w.summary());
+    }
+    s
+}
+
+fn server_info(c: &Caller) -> String {
+    let Some(w) = &c.ws else {
+        return pick_hint(c);
+    };
+    let mut s = w.summary();
+    for p in &w.projects {
+        let _ = writeln!(s, "  @{} = {}", p.name, p.path.display());
+    }
+    s.push_str("  commands:\n");
+    for line in w.policy.describe(w.mode).lines() {
+        let _ = writeln!(s, "  {line}");
+    }
+    s.push_str(&paths_rule(w));
+    s.push('\n');
+    s.push_str(&c.app.cfg.limits.summary());
     s.push_str("secrets (.env, keys, .git internals…) are hidden from file tools.\n");
     s
 }
 
 /// Dispatch a tool call. Returns (text, is_error). Filesystem tools run on the
 /// blocking pool so a big search never stalls the async runtime.
-pub async fn call(ctx: &ToolCtx, name: &str, args: Value) -> (String, bool) {
+pub async fn call(caller: &Caller, name: &str, args: Value) -> (String, bool) {
     let args = if args.is_null() { json!({}) } else { args };
     let Some(def) = DEFS.iter().find(|d| d.name == name) else {
         return (format!("unknown tool '{name}'"), true);
     };
-    if !available(def, ctx, &ctx.view) {
+    if !available(def, caller) {
         let why = if def.write {
-            "every workspace you were granted is read-only"
+            "the workspace is read-only"
         } else {
             "it is turned off or nothing is allowed"
         };
@@ -408,10 +448,38 @@ pub async fn call(ctx: &ToolCtx, name: &str, args: Value) -> (String, bool) {
             true,
         );
     }
+    match name {
+        "server_info" => return (server_info(caller), false),
+        "use_workspace" => {
+            return match parse::<UseArgs>(args) {
+                Ok(a) => match crate::mcp::pick_workspace(caller, &a.name) {
+                    Ok(w) => (
+                        format!("Working in {}{}", w.summary(), paths_rule(&w)),
+                        false,
+                    ),
+                    Err(e) => (format!("error: {e}"), true),
+                },
+                Err(ToolError::Msg(m) | ToolError::Output(m)) => (format!("error: {m}"), true),
+            }
+        }
+        _ => {}
+    }
+    let Some(ws) = caller.ws.clone() else {
+        return (
+            format!("error: no workspace picked yet. {}", pick_hint(caller)),
+            true,
+        );
+    };
+    let ctx = &ToolCtx {
+        app: caller.app.clone(),
+        ws,
+        client_id: caller.client_id.clone(),
+        family: caller.family.clone(),
+        sid: caller.sid.clone(),
+    };
     let touched = touched_paths(name, &args);
     let command = command_label(name, &args);
     let res: ToolResult = match name {
-        "server_info" => Ok(server_info(ctx, &ctx.view)),
         "run_command" => match parse(args) {
             Ok(a) => exec::run_command(ctx, a).await,
             Err(e) => Err(e),
@@ -439,13 +507,7 @@ pub async fn call(ctx: &ToolCtx, name: &str, args: Value) -> (String, bool) {
             }
             let c = ctx.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                session::record(
-                    &c,
-                    &c.client_id,
-                    c.sid.as_deref(),
-                    &files,
-                    command.as_deref(),
-                )
+                session::record(&c, &files, command.as_deref())
             })
             .await;
         }
@@ -527,9 +589,7 @@ fn command_label(name: &str, args: &Value) -> Option<String> {
 
 fn sync_call(c: &ToolCtx, name: &str, args: Value) -> ToolResult {
     match name {
-        "session_memory" => {
-            parse(args).and_then(|a| session::session_memory(c, a, &c.client_id, c.sid.as_deref()))
-        }
+        "session_memory" => parse(args).and_then(|a| session::session_memory(c, a)),
         "agent_context" => parse(args).and_then(|a| context::agent_context(c, a, &c.client_id)),
         "apply_patch" => parse(args).and_then(|a| patch::apply_patch(c, a)),
         "file_info" => parse(args).and_then(|a| fs::file_info(c, a)),

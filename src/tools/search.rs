@@ -85,7 +85,7 @@ pub fn search(app: &ToolCtx, a: SearchArgs) -> ToolResult {
             budget_hit = true;
             break;
         }
-        let Some(text) = super::fs::read_text_for_search(&app.view.guard, p, max_file) else {
+        let Some(text) = super::fs::read_text_for_search(&app.ws.guard, p, max_file) else {
             continue;
         };
         scanned += text.len() as u64;
@@ -103,7 +103,7 @@ pub fn search(app: &ToolCtx, a: SearchArgs) -> ToolResult {
             continue; // multi-line match only; skip in line mode
         }
         files += 1;
-        let name = app.view.guard.display_abs(p);
+        let name = app.ws.guard.display_abs(p);
         if a.files_only {
             let _ = writeln!(out, "{name} ({})", hits.len());
             matches += hits.len();

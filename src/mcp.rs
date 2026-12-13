@@ -1,5 +1,6 @@
 //! MCP over Streamable HTTP: JSON-RPC in, `application/json` out.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
@@ -10,16 +11,15 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use crate::server::App;
-use crate::tools::ToolCtx;
+use crate::tools::Caller;
+use crate::workspace::Workspace;
 
 pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Tools act on the owner's Linux machine, inside the projects of the \
-workspaces you were granted (server_info lists them). Start with agent_context (the owner's rules; follow them) and session_memory (recall). \
-Navigate with outline, search and find_files, then read_file only the lines you need. \
-Edit with edit_file; move, copy or delete with file_op. For bigger changes, if you have a sandbox, clone at `git rev-parse HEAD`, \
-apply `git diff HEAD`, work and test there, then send one apply_patch. \
-Before you finish, session_memory save (title, summary, open items).";
+const INSTRUCTIONS: &str = "Tools act on the owner's Linux machine. Start with agent_context \
+(the owner's rules; follow them) and session_memory (recall). Find code with outline, search, find_files; \
+read_file only the lines you need. Edit with edit_file or apply_patch; file_op moves, copies, deletes. \
+Before you finish, session_memory save.";
 
 const MAX_MCP_SESSIONS: usize = 10_000;
 const MCP_SESSION_IDLE: u64 = 7 * 86_400;
@@ -38,32 +38,77 @@ fn session_header(headers: &HeaderMap) -> Result<Option<String>, Response> {
     }
 }
 
-/// Bind or check a session id. False when it belongs to another client.
-fn touch_session(app: &App, sid: &str, client_id: &str) -> bool {
+/// One MCP session: its OAuth client, when it was last seen, and the
+/// workspace it picked.
+#[derive(Default)]
+pub struct McpSession {
+    client_id: String,
+    seen: u64,
+    workspace: Option<String>,
+}
+
+/// Bind or check a session id and return its picked workspace. `Err` when
+/// the id belongs to another client.
+fn touch_session(app: &App, sid: &str, client_id: &str) -> Result<Option<String>, ()> {
     let now = crate::util::now_secs();
     let mut m = crate::util::lock(&app.mcp_sessions);
-    if let Some((c, seen)) = m.get_mut(sid) {
-        if c != client_id {
-            return false;
+    if let Some(s) = m.get_mut(sid) {
+        if s.client_id != client_id {
+            return Err(());
         }
-        *seen = now;
-        return true;
+        s.seen = now;
+        return Ok(s.workspace.clone());
     }
     if m.len() >= MAX_MCP_SESSIONS {
-        m.retain(|_, (_, seen)| now.saturating_sub(*seen) < MCP_SESSION_IDLE);
+        m.retain(|_, s| now.saturating_sub(s.seen) < MCP_SESSION_IDLE);
         if m.len() >= MAX_MCP_SESSIONS {
-            if let Some(oldest) = m
-                .iter()
-                .min_by_key(|(_, (_, s))| *s)
-                .map(|(k, _)| k.clone())
-            {
+            if let Some(oldest) = m.iter().min_by_key(|(_, s)| s.seen).map(|(k, _)| k.clone()) {
                 m.remove(&oldest);
             }
         }
     }
     // Unknown ids (e.g. after a restart) are adopted by this client.
-    m.insert(sid.to_string(), (client_id.to_string(), now));
-    true
+    m.insert(
+        sid.to_string(),
+        McpSession {
+            client_id: client_id.to_string(),
+            seen: now,
+            workspace: None,
+        },
+    );
+    Ok(None)
+}
+
+/// `use_workspace`: fix the session's workspace. Picking again is allowed
+/// only for the same one, or when the picked one is no longer granted.
+pub fn pick_workspace(c: &Caller, name: &str) -> Result<Arc<Workspace>, String> {
+    let names = || {
+        c.granted
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let Some(w) = c.granted.iter().find(|w| w.name == name) else {
+        return Err(format!("no workspace '{name}'; granted: {}", names()));
+    };
+    if let Some(cur) = &c.ws {
+        if cur.name != name {
+            return Err(format!(
+                "this session works in '{}' and cannot switch; start a new session for '{name}'",
+                cur.name
+            ));
+        }
+        return Ok(Arc::clone(w));
+    }
+    let Some(sid) = &c.sid else {
+        return Err("your client sent no Mcp-Session-Id, so a pick cannot be kept".into());
+    };
+    let mut m = crate::util::lock(&c.app.mcp_sessions);
+    let s = m.entry(sid.clone()).or_default();
+    s.client_id.clone_from(&c.client_id);
+    s.workspace = Some(name.to_string());
+    Ok(Arc::clone(w))
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -88,7 +133,7 @@ pub async fn end_session(State(app): State<App>, headers: HeaderMap) -> Response
     };
     let mut m = crate::util::lock(&app.mcp_sessions);
     match m.get(&sid) {
-        Some((c, _)) if *c == rec.client_id => {
+        Some(s) if s.client_id == rec.client_id => {
             m.remove(&sid);
             StatusCode::NO_CONTENT.into_response()
         }
@@ -120,11 +165,11 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     let Some(rec) = app.store.validate_access(token) else {
         return unauthorized(&app, Some("invalid_token"));
     };
-    // No granted workspace left (removed from the config, or a token from
-    // before workspaces): connect again to pick some.
-    let Some(view) = app.workspaces.view(&rec.workspaces) else {
+    // No granted workspace left in the config: connect again to pick some.
+    let granted = app.workspaces.granted(&rec.workspaces);
+    if granted.is_empty() {
         return unauthorized(&app, Some("invalid_token"));
-    };
+    }
     if let Some(v) = headers
         .get("mcp-protocol-version")
         .and_then(|v| v.to_str().ok())
@@ -137,9 +182,11 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
         Ok(s) => s,
         Err(r) => return r,
     };
+    let mut picked = None;
     if let Some(s) = &sid {
-        if !touch_session(&app, s, &rec.client_id) {
-            return (StatusCode::NOT_FOUND, "unknown session").into_response();
+        match touch_session(&app, s, &rec.client_id) {
+            Ok(p) => picked = p,
+            Err(()) => return (StatusCode::NOT_FOUND, "unknown session").into_response(),
         }
     }
     let is_init = |m: &Value| m.get("method").and_then(|v| v.as_str()) == Some("initialize");
@@ -160,16 +207,22 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     let mut new_sid = None;
     if starts {
         let s = crate::util::random_token(24);
-        touch_session(&app, &s, &rec.client_id);
+        let _ = touch_session(&app, &s, &rec.client_id);
         sid = Some(s.clone());
         new_sid = Some(s);
+        picked = None;
     }
-    let ctx = ToolCtx {
+    let ws = match granted.as_slice() {
+        [only] => Some(Arc::clone(only)),
+        _ => picked.and_then(|p| granted.iter().find(|w| w.name == p).cloned()),
+    };
+    let ctx = Caller {
         app: app.clone(),
-        view,
         client_id: rec.client_id,
         family: rec.family,
         sid,
+        granted,
+        ws,
     };
     let mut resp = respond(&ctx, msg).await;
     if let Some(s) = new_sid {
@@ -180,7 +233,7 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     resp
 }
 
-async fn respond(ctx: &ToolCtx, msg: Value) -> Response {
+async fn respond(ctx: &Caller, msg: Value) -> Response {
     match msg {
         Value::Array(items) => {
             if items.is_empty() || items.len() > 50 {
@@ -209,7 +262,7 @@ async fn respond(ctx: &ToolCtx, msg: Value) -> Response {
     }
 }
 
-async fn process(ctx: &ToolCtx, msg: Value) -> Option<Value> {
+async fn process(ctx: &Caller, msg: Value) -> Option<Value> {
     let (app, client_id) = (&ctx.app, ctx.client_id.as_str());
     let Some(obj) = msg.as_object() else {
         return Some(rpc_error(Value::Null, -32600, "invalid request"));
@@ -248,11 +301,11 @@ async fn process(ctx: &ToolCtx, msg: Value) -> Option<Value> {
                 "protocolVersion": ver,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "workbench-mcp", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": INSTRUCTIONS,
+                "instructions": instructions(ctx),
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(crate::tools::list(app, &ctx.view)),
+        "tools/list" => Ok(crate::tools::list(ctx)),
         "tools/call" => {
             let name = params
                 .get("name")
@@ -292,6 +345,19 @@ async fn process(ctx: &ToolCtx, msg: Value) -> Option<Value> {
         Ok(r) => json!({"jsonrpc":"2.0","id":id,"result":r}),
         Err((c, m)) => rpc_error(id, c, m),
     })
+}
+
+/// The fixed text plus this caller's workspace (or the list to pick from).
+fn instructions(c: &Caller) -> String {
+    let ws = match &c.ws {
+        Some(w) => format!(
+            "Workspace, fixed for this session: {}{}",
+            w.summary(),
+            crate::tools::paths_rule(w)
+        ),
+        None => crate::tools::pick_hint(c),
+    };
+    format!("{INSTRUCTIONS}\n{ws}")
 }
 
 fn tool_result(text: String, is_error: bool) -> Value {

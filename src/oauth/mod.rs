@@ -369,7 +369,7 @@ fn consent(
     );
     let all = app.workspaces.all();
     let describe = |w: &crate::workspace::Workspace| {
-        let projects: Vec<&str> = w.projects.iter().map(|(n, _)| n.as_str()).collect();
+        let projects: Vec<&str> = w.projects.iter().map(|p| p.name.as_str()).collect();
         format!(
             "<b>{}</b> ({}): {}",
             html_escape(&w.name),
@@ -381,11 +381,11 @@ fn consent(
         )
     };
     let mut boxes = String::new();
-    if let [w] = all {
+    if let [w] = all.as_slice() {
         let _ = write!(body, "<p>Workspace: {}</p>", describe(w));
     } else {
         body.push_str("<p>Workspaces this app may use (it sees nothing of the others):</p>");
-        for w in all {
+        for w in all.iter() {
             let _ = write!(
                 boxes,
                 "<label><input type=checkbox name='ws_{}'{}> {}</label>",
@@ -456,7 +456,7 @@ pub async fn authorize_post(
         })
         .and_then(|c| c.client_name);
     let all = app.workspaces.all();
-    let grant: Vec<String> = match all {
+    let grant: Vec<String> = match all.as_slice() {
         [w] => vec![w.name.clone()],
         _ => all
             .iter()
