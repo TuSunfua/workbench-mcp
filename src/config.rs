@@ -23,11 +23,12 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub limits: Limits,
-    /// `[[workspace]]` entries. Every file operation is confined to these roots.
-    pub workspace: Vec<Root>,
+    /// `[[workspace]]` entries: what a connector can be granted.
+    #[serde(rename = "workspace")]
+    pub workspaces: Vec<WorkspaceConfig>,
     #[serde(default)]
     pub deny: DenyConfig,
-    /// `[[command]]` allowlist rules. Empty = `run_command` refuses everything.
+    /// `[[command]]` rules added to the standard set in every workspace.
     #[serde(default, rename = "command")]
     pub commands: Vec<CommandRule>,
     #[serde(default)]
@@ -43,17 +44,18 @@ pub struct Config {
 pub struct ServerConfig {
     #[serde(default = "default_bind")]
     pub bind: SocketAddr,
-    /// The public HTTPS origin Cloudflare Tunnel serves, e.g. `https://mcp.example.com`.
+    /// The public HTTPS origin Cloudflare Tunnel serves, e.g. `https://workbench.example.com`.
     pub public_url: String,
     /// Where `auth.toml`, `state.json`, `audit.log` and the kill-switch files live.
     pub data_dir: PathBuf,
+    /// Default mode of a workspace that sets none.
     #[serde(default = "default_mode")]
     pub mode: Mode,
     /// Refuse to bind a non-loopback address unless this is true.
     #[serde(default)]
     pub allow_non_loopback: bool,
-    /// Extra browser origins allowed to send requests (rarely needed).
-    #[serde(default)]
+    /// Browser origins, besides public_url, allowed to send requests.
+    #[serde(default = "default_origins")]
     pub allowed_origins: Vec<String>,
 }
 
@@ -186,11 +188,88 @@ impl Limits {
     }
 }
 
+/// A workspace: projects, a mode and a command allowlist, granted to a
+/// connector as a whole.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Root {
+pub struct WorkspaceConfig {
+    pub name: String,
+    #[serde(default)]
+    pub mode: Option<Mode>,
+    #[serde(default)]
+    pub projects: Vec<ProjectEntry>,
+    /// Old single-root form; `Config::finish` folds these into one workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Programs dropped from the inherited rules.
+    #[serde(default)]
+    pub exclude_commands: Vec<String>,
+    #[serde(default, rename = "command")]
+    pub commands: Vec<CommandRule>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ProjectEntry {
+    Path(PathBuf),
+    Named(Project),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
     pub name: String,
     pub path: PathBuf,
+}
+
+impl WorkspaceConfig {
+    /// Projects with their names (after `Config::finish`, every entry is named).
+    pub fn projects(&self) -> Vec<Project> {
+        self.projects
+            .iter()
+            .map(|p| match p {
+                ProjectEntry::Named(p) => p.clone(),
+                ProjectEntry::Path(path) => Project {
+                    name: project_name(path),
+                    path: path.clone(),
+                },
+            })
+            .collect()
+    }
+
+    pub fn mode(&self, default: Mode) -> Mode {
+        self.mode.unwrap_or(default)
+    }
+}
+
+fn project_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| "root".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Standard rules every workspace inherits (see docs/commands.md).
+pub fn standard_commands() -> Vec<CommandRule> {
+    #[derive(Deserialize)]
+    struct F {
+        command: Vec<CommandRule>,
+    }
+    toml::from_str::<F>(STANDARD_COMMANDS_TOML)
+        .expect("built-in rules parse")
+        .command
+}
+
+/// The rules in effect in `ws`: standard, then `[[command]]`, then the
+/// workspace's own; a layer's rules for a program replace that program's
+/// rules from the layers below, and `exclude_commands` drops programs.
+pub fn effective_commands(shared: &[CommandRule], ws: &WorkspaceConfig) -> Vec<CommandRule> {
+    let mut out = standard_commands();
+    for layer in [shared, ws.commands.as_slice()] {
+        let progs: Vec<&str> = layer.iter().map(|r| r.program.as_str()).collect();
+        out.retain(|r| !progs.contains(&r.program.as_str()));
+        out.extend(layer.iter().cloned());
+    }
+    out.retain(|r| !ws.exclude_commands.contains(&r.program));
+    out
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -556,6 +635,9 @@ fn default_bind() -> SocketAddr {
 fn default_mode() -> Mode {
     Mode::ReadOnly
 }
+fn default_origins() -> Vec<String> {
+    vec!["https://claude.ai".into()]
+}
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
@@ -593,12 +675,58 @@ impl Config {
             .with_context(|| format!("reading config {}", path.display()))?;
         let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        cfg.server.data_dir = expand(&cfg.server.data_dir);
-        for r in &mut cfg.workspace {
-            r.path = expand(&r.path);
-        }
-        cfg.validate()?;
+        cfg.finish()?;
         Ok(cfg)
+    }
+
+    /// Expand `~`, fold the old `[[workspace]] name/path` form into one
+    /// workspace "default", name every project, then validate.
+    pub fn finish(&mut self) -> Result<()> {
+        self.server.data_dir = expand(&self.server.data_dir);
+        let legacy = self.workspaces.iter().filter(|w| w.path.is_some()).count();
+        if legacy > 0 {
+            if legacy != self.workspaces.len()
+                || self.workspaces.iter().any(|w| {
+                    !w.projects.is_empty()
+                        || w.mode.is_some()
+                        || !w.commands.is_empty()
+                        || !w.exclude_commands.is_empty()
+                })
+            {
+                bail!("[[workspace]] uses either `projects` (current form) or only name/path (old form), not both");
+            }
+            let projects = self
+                .workspaces
+                .drain(..)
+                .map(|w| {
+                    ProjectEntry::Named(Project {
+                        name: w.name,
+                        path: w.path.unwrap_or_default(),
+                    })
+                })
+                .collect();
+            self.workspaces.push(WorkspaceConfig {
+                name: "default".into(),
+                mode: None,
+                projects,
+                path: None,
+                exclude_commands: vec![],
+                commands: vec![],
+            });
+        }
+        for w in &mut self.workspaces {
+            w.projects = w
+                .projects()
+                .into_iter()
+                .map(|p| {
+                    ProjectEntry::Named(Project {
+                        name: p.name,
+                        path: expand(&p.path),
+                    })
+                })
+                .collect();
+        }
+        self.validate()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -609,7 +737,7 @@ impl Config {
         }
         if u.path() != "/" && !u.path().is_empty() {
             bail!(
-                "server.public_url must be an origin without a path, e.g. https://mcp.example.com"
+                "server.public_url must be an origin without a path, e.g. https://workbench.example.com"
             );
         }
         if !self.server.bind.ip().is_loopback() && !self.server.allow_non_loopback {
@@ -619,19 +747,43 @@ impl Config {
                 self.server.bind
             );
         }
-        if self.workspace.is_empty() {
-            bail!("at least one [[workspace]] root is required");
+        if self.workspaces.is_empty() {
+            bail!("at least one [[workspace]] is required");
         }
-        let mut names = std::collections::HashSet::new();
-        for r in &self.workspace {
-            if r.name.is_empty() || r.name.contains('/') || !names.insert(&r.name) {
-                bail!("workspace names must be unique, non-empty and contain no '/'");
+        let ok_name = |n: &str| {
+            !n.is_empty()
+                && n.len() <= 40
+                && n.chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        let mut ws_names = std::collections::HashSet::new();
+        let mut project_names = std::collections::HashSet::new();
+        for w in &self.workspaces {
+            if !ok_name(&w.name) || !ws_names.insert(&w.name) {
+                bail!(
+                    "workspace '{}': names must be unique and use letters, digits, '-', '_', '.'",
+                    w.name
+                );
             }
-            if !r.path.is_absolute() {
-                bail!("workspace path {} must be absolute", r.path.display());
+            if w.projects.is_empty() {
+                bail!("workspace '{}' has no projects", w.name);
             }
-            if r.path == Path::new("/") {
-                bail!("refusing to expose / as a workspace root");
+            for p in w.projects() {
+                if !ok_name(&p.name) || !project_names.insert(p.name.clone()) {
+                    bail!(
+                        "project '{}' (workspace '{}'): project names must be unique across \
+                         all workspaces and use letters, digits, '-', '_', '.'; \
+                         give one a name: {{ name = \"x\", path = \"...\" }}",
+                        p.name,
+                        w.name
+                    );
+                }
+                if !p.path.is_absolute() {
+                    bail!("project path {} must be absolute", p.path.display());
+                }
+                if p.path == Path::new("/") {
+                    bail!("refusing to expose / as a project");
+                }
             }
         }
         let l = &self.limits;
@@ -646,6 +798,12 @@ impl Config {
         }
         if l.request_body_bytes <= l.max_write_bytes {
             bail!("limits.request_body_bytes must be larger than max_write_bytes");
+        }
+        for o in &self.server.allowed_origins {
+            let u = url::Url::parse(o).with_context(|| format!("server.allowed_origins {o}"))?;
+            if u.origin().ascii_serialization() != *o {
+                bail!("server.allowed_origins entries are bare origins like https://claude.ai (got {o})");
+            }
         }
         for u in &self.oauth.allowed_redirect_uris {
             let p = url::Url::parse(u).with_context(|| format!("oauth redirect {u}"))?;
@@ -684,7 +842,8 @@ impl Config {
         if !(300..=20_000).contains(&m.recall_chars) {
             bail!("memory.recall_chars must be 300..=20000");
         }
-        for c in &self.commands {
+        let ws_rules = self.workspaces.iter().flat_map(|w| &w.commands);
+        for c in self.commands.iter().chain(ws_rules) {
             if c.program.is_empty() || c.program.contains('/') {
                 bail!("command.program must be a bare name; use `path` for an absolute path");
             }
@@ -705,24 +864,31 @@ impl Config {
     }
 }
 
-/// A starter config written by `init`.
-pub fn starter_config(public_url: &str, data_dir: &Path, roots: &[PathBuf]) -> String {
+/// A starter config written by `init`: one workspace with these projects.
+pub fn starter_config(
+    public_url: &str,
+    data_dir: &Path,
+    workspace: &str,
+    projects: &[PathBuf],
+) -> String {
     let q = |v: &str| toml::Value::String(v.into()).to_string();
     let mut s = String::new();
-    let _ = write!(s,
-        "# workbench-mcp configuration. See config.example.toml for every option.\n\n\
-         [server]\nbind = \"127.0.0.1:8787\"\npublic_url = {}\ndata_dir = {}\n\
-         # read_only: list/read/search + read-only commands. read_write: also edit files and run all allowlisted commands.\n\
-         mode = \"read_only\"\n\n",
+    let _ = write!(
+        s,
+        "# workbench-mcp configuration. Every option: config.example.toml and docs/configuration.md.\n\n\
+         [server]\nbind = \"127.0.0.1:8787\"\npublic_url = {}\ndata_dir = {}\n\n\
+         # A connector is granted whole workspaces when you approve it. Paths look like\n\
+         # @project/src/main.rs; with one project, plain relative paths work.\n\
+         [[workspace]]\nname = {}\n\
+         # read_only: list/read/search + read-only commands. read_write: also edit files and run every allowed command.\n\
+         mode = \"read_only\"\nprojects = [\n",
         q(public_url),
-        q(&data_dir.to_string_lossy())
+        q(&data_dir.to_string_lossy()),
+        q(workspace)
     );
     let mut names: Vec<String> = vec![];
-    for (i, r) in roots.iter().enumerate() {
-        let base = r.file_name().map_or_else(
-            || format!("root{i}"),
-            |n| n.to_string_lossy().replace('/', ""),
-        );
+    for p in projects {
+        let base = project_name(p);
         let name = (1..)
             .map(|k| {
                 if k == 1 {
@@ -736,26 +902,29 @@ pub fn starter_config(public_url: &str, data_dir: &Path, roots: &[PathBuf]) -> S
         names.push(name.clone());
         let _ = writeln!(
             s,
-            "[[workspace]]\nname = {}\npath = {}\n",
+            "  {{ name = {}, path = {} }},",
             q(&name),
-            q(&r.to_string_lossy())
+            q(&p.to_string_lossy())
         );
     }
-    s.push_str(DEFAULT_COMMANDS_TOML);
+    s.push_str(
+        "]\n\
+         # The standard git rules are inherited (`workbench-mcp check` lists them).\n\
+         # exclude_commands = [\"git\"]\n\
+         # [[workspace.command]]\n\
+         # program = \"cargo\"\n\
+         # subcommands = [\"check\", \"build\", \"test\", \"clippy\", \"fmt\"]\n\
+         # deny_args = [\"--config\", \"-Z\"]\n\
+         # pass_env = [\"RUSTUP_HOME\", \"CARGO_HOME\"]\n",
+    );
     s
 }
 
-pub const DEFAULT_COMMANDS_TOML: &str = r#"# ---- Command allowlist -------------------------------------------------
-# Commands run WITHOUT a shell, with a clean environment, inside a workspace root.
-# WARNING: build tools (cargo, npm, make, python...) execute project code. Only
-# enable them for repos you trust, ideally with the server running as a
-# dedicated user or in Docker (see docs/security.md).
-
-# Global git options (-c, -C, --git-dir, --work-tree…) only work before the
-# subcommand, and the subcommand must come first, so they cannot be passed.
-# That frees -c/-C for their per-command meanings (log -c, diff -C,
-# switch -c, commit -C). The long forms stay denied as a belt-and-braces.
-
+/// Rules every workspace inherits. Global git options (-c, -C, --git-dir…)
+/// only work before the subcommand, and the subcommand must come first, so
+/// they cannot be passed; the long forms stay denied as a belt-and-braces.
+/// `commit` has its own rule because there -n means --no-verify.
+pub const STANDARD_COMMANDS_TOML: &str = r#"
 [[command]]
 program = "git"
 read_only = true
@@ -764,26 +933,14 @@ deny_args = ["--output", "--ext-diff", "--textconv", "--filters", "--exec", "--e
 
 [[command]]
 program = "git"
-read_only = false
 subcommands = ["add", "restore", "switch", "checkout", "stash", "branch", "mv", "rm", "reset", "tag", "merge", "cherry-pick", "revert"]
 deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify"]
 
-# commit has its own rule because there -n means --no-verify (skip hooks),
-# while add/mv/rm -n is a harmless dry run. value_flags lists short options
-# that take a value, so `-mnew` reads as `-m new`, not as a bundle with -n.
 [[command]]
 program = "git"
-read_only = false
 subcommands = ["commit"]
 deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify", "-n"]
 value_flags = ["-m", "-F", "-C", "-c", "-t"]
-
-# [[command]]
-# program = "cargo"
-# subcommands = ["check", "build", "test", "clippy", "fmt", "tree", "metadata"]
-# deny_args = ["--config", "-Z"]
-# pass_env = ["RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN"]
-# timeout_secs = 600
 "#;
 
 #[cfg(test)]
@@ -793,11 +950,60 @@ mod tests {
     #[test]
     fn example_config_is_valid() {
         let mut cfg: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
-        for r in &mut cfg.workspace {
-            r.path = expand(&r.path);
-        }
-        cfg.validate().unwrap();
-        assert_eq!(cfg.commands.len(), 3);
+        cfg.finish().unwrap();
+        assert_eq!(cfg.workspaces.len(), 2);
+        let personal = effective_commands(&cfg.commands, &cfg.workspaces[0]);
+        assert!(personal.iter().any(|r| r.program == "git"));
+        let client = effective_commands(&cfg.commands, &cfg.workspaces[1]);
+        assert!(client.iter().all(|r| r.program != "git"));
+    }
+
+    fn parse(ws: &str) -> Result<Config> {
+        let mut c: Config = toml::from_str(&format!(
+            "[server]\npublic_url='https://x.example'\ndata_dir='/tmp/d'\n{ws}"
+        ))?;
+        c.finish()?;
+        Ok(c)
+    }
+
+    #[test]
+    fn old_workspace_form_becomes_one_workspace() {
+        let c = parse(
+            "[[workspace]]\nname='a'\npath='/tmp/a'\n[[workspace]]\nname='b'\npath='/tmp/b'\n",
+        )
+        .unwrap();
+        assert_eq!(c.workspaces.len(), 1);
+        assert_eq!(c.workspaces[0].name, "default");
+        let names: Vec<String> = c.workspaces[0]
+            .projects()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(parse("[[workspace]]\nname='a'\npath='/tmp/a'\nprojects=['/tmp/b']\n").is_err());
+    }
+
+    #[test]
+    fn project_names_are_unique_across_workspaces() {
+        let two = "[[workspace]]\nname='w1'\nprojects=['/x/api']\n[[workspace]]\nname='w2'\nprojects=['/y/api']\n";
+        assert!(parse(two).is_err());
+        let named = two.replace("['/y/api']", "[{ name = 'api2', path = '/y/api' }]");
+        assert!(parse(&named).is_ok());
+        assert!(parse("[[workspace]]\nname='w'\nprojects=[]\n").is_err());
+    }
+
+    #[test]
+    fn command_layers_replace_by_program() {
+        let c = parse(
+            "[[command]]\nprogram='cargo'\nsubcommands=['build']\n\
+             [[workspace]]\nname='w'\nprojects=['/x/a']\nexclude_commands=['cargo']\n\
+             [[workspace.command]]\nprogram='git'\nread_only=true\nsubcommands=['status']\n",
+        )
+        .unwrap();
+        let rules = effective_commands(&c.commands, &c.workspaces[0]);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].subcommands, ["status"]);
+        assert_eq!(standard_commands().len(), 3);
     }
 
     #[test]
@@ -844,25 +1050,27 @@ mod tests {
     #[test]
     fn public_origin_matches_what_browsers_send() {
         let mut c: Config = toml::from_str(
-            "[server]\npublic_url='https://MCP.Example.com:443/'\ndata_dir='/tmp/d'\n[[workspace]]\nname='w'\npath='/tmp'\n",
+            "[server]\npublic_url='https://Workbench.Example.com:443/'\ndata_dir='/tmp/d'\n[[workspace]]\nname='w'\nprojects=['/tmp']\n",
         )
         .unwrap();
-        assert_eq!(c.public_origin(), "https://mcp.example.com");
-        c.server.public_url = "https://mcp.example.com:8443".into();
-        assert_eq!(c.public_origin(), "https://mcp.example.com:8443");
+        assert_eq!(c.public_origin(), "https://workbench.example.com");
+        c.server.public_url = "https://workbench.example.com:8443".into();
+        assert_eq!(c.public_origin(), "https://workbench.example.com:8443");
     }
 
     #[test]
     fn rejects_unsafe_settings() {
         let base = |extra: &str| {
-            format!("[server]\npublic_url='https://x.example'\ndata_dir='/tmp/d'\n{extra}\n[[workspace]]\nname='w'\npath='/tmp'\n")
+            format!("[server]\npublic_url='https://x.example'\ndata_dir='/tmp/d'\n{extra}\n[[workspace]]\nname='w'\nprojects=['/tmp']\n")
         };
-        let c: Config = toml::from_str(&base("bind='0.0.0.0:8787'")).unwrap();
-        assert!(c.validate().is_err());
-        let c: Config =
-            toml::from_str(&base("").replace("https://x.example", "http://x.example")).unwrap();
-        assert!(c.validate().is_err());
-        let c: Config = toml::from_str(&base("").replace("path='/tmp'", "path='/'")).unwrap();
-        assert!(c.validate().is_err());
+        let check = |t: String| {
+            let mut c: Config = toml::from_str(&t).unwrap();
+            c.finish()
+        };
+        assert!(check(base("")).is_ok());
+        assert!(check(base("bind='0.0.0.0:8787'")).is_err());
+        assert!(check(base("").replace("https://x.example", "http://x.example")).is_err());
+        assert!(check(base("").replace("['/tmp']", "['/']")).is_err());
+        assert!(check(base("allowed_origins=['https://a.example/x']")).is_err());
     }
 }

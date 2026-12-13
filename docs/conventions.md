@@ -29,9 +29,11 @@ Rules for changing this repository, for people and agents alike.
 - `tools/list` stays under the budget asserted in `tests/e2e.rs` (currently 7200 bytes). Adding a tool or field means trimming elsewhere.
 - Outputs are compact plain text: no decoration, no repeated paths, head + tail for long output.
 
-## Workspaces
+## Workspaces and agents
 
-- Every workspace is treated the same. No code may assume a first or default root.
+- Every workspace and project is treated the same. No code may assume a first or default one.
+- Tools take `&ToolCtx` and use `view.guard`; never the full workspace list.
+- Claude is supported best, never assumed: no hardcoded client names, origins or wording outside config defaults and `agent_context` profiles.
 
 ## Tests
 
@@ -41,4 +43,5 @@ Rules for changing this repository, for people and agents alike.
 
 ## Docs
 
+- `docs/` and `AGENTS.md` are written for AI contributors: dense, exact, no marketing. `README.md` is for the owner: short, how to run it.
 - User-facing changes update the matching file in `docs/` and, if needed, `README.md` and `config.example.toml`.

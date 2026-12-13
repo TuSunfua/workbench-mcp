@@ -12,11 +12,32 @@ use std::fmt::Write as _;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use crate::config::Mode;
 use std::path::Path;
+use std::sync::Arc;
 
+use crate::config::Mode;
 use crate::policy::path::{Intent, PathError, Resolved};
-use crate::server::AppState;
+use crate::server::{App, AppState};
+use crate::workspace::View;
+
+/// One tool call: the server, the caller's view of its granted workspaces,
+/// and who is calling.
+#[derive(Clone)]
+pub struct ToolCtx {
+    pub app: App,
+    pub view: Arc<View>,
+    pub client_id: String,
+    /// Token family (one approval); jobs are scoped to it.
+    pub family: String,
+    pub sid: Option<String>,
+}
+
+impl std::ops::Deref for ToolCtx {
+    type Target = AppState;
+    fn deref(&self) -> &AppState {
+        &self.app
+    }
+}
 
 #[derive(Debug)]
 pub enum ToolError {
@@ -59,7 +80,7 @@ const DEFS: &[Def] = &[
         name: "server_info",
         write: false,
         destructive: false,
-        desc: "Roots, mode, allowed commands and limits.",
+        desc: "Your workspaces: their projects (@name = path), mode and allowed commands; limits.",
         schema: || json!({"type":"object","properties":{}}),
     },
     Def {
@@ -168,15 +189,15 @@ const DEFS: &[Def] = &[
         desc: "Apply a unified diff (git diff, many files) atomically: every hunk must match or nothing is written. Adds, deletes and renames ('rename from'/'rename to' lines, as git diff -M writes) OK; no binaries.",
         schema: || json!({"type":"object","required":["patch"],"properties":{
             "patch":{"type":"string"},
-            "dir":{"type":"string","description":"base dir, e.g. '@name'"},
+            "dir":{"type":"string","description":"base dir, e.g. '@project'"},
             "expect_sha256":{"type":"object","additionalProperties":{"type":"string"},"description":"path: sha256 prefix"},
             "dry_run":{"type":"boolean"}}}),
     },
     Def {
-        name: "hash_files",
+        name: "file_info",
         write: false,
         destructive: false,
-        desc: "sha256 (12 hex) and size, to check a copy you edit elsewhere matches before apply_patch.",
+        desc: "Per path: sha256 (12 hex), size, mtime, or dir/missing. Check existence, or that a copy you edit elsewhere matches before apply_patch.",
         schema: || json!({"type":"object","required":["paths"],"properties":{
             "paths":{"type":"array","items":{"type":"string"},"maxItems":500}}}),
     },
@@ -229,19 +250,19 @@ const DEFS: &[Def] = &[
     },
 ];
 
-fn available(def: &Def, app: &AppState) -> bool {
+fn available(def: &Def, app: &AppState, view: &View) -> bool {
     match def.name {
-        "run_command" | "read_output" => app.policy.summary_programs(app.cfg.server.mode) != "none",
+        "run_command" | "read_output" => view.any_commands(),
         "agent_context" => app.cfg.context.enabled,
         "session_memory" => app.cfg.memory.enabled,
-        _ => !def.write || app.cfg.server.mode == Mode::ReadWrite,
+        _ => !def.write || view.any_writable(),
     }
 }
 
-pub fn list(app: &AppState) -> Value {
+pub fn list(app: &AppState, view: &View) -> Value {
     let tools: Vec<Value> = DEFS
         .iter()
-        .filter(|d| available(d, app))
+        .filter(|d| available(d, app, view))
         .map(|d| {
             // Only hints that differ from the MCP defaults (readOnly=false,
             // destructive=true, openWorld=true), to keep tools/list small.
@@ -273,13 +294,12 @@ fn glob_matcher(g: &str) -> Result<globset::GlobMatcher, ToolError> {
         .map_err(|e| ToolError::msg(format!("bad glob: {e}")))
 }
 
-/// File filter for search and outline: matches the relative path or the file name.
-/// What a listing or search covers: `path`, or every root when `path` is ".".
+/// What a listing or search covers: `path`, or every project when `path` is ".".
 pub(crate) struct Scope(pub Vec<Resolved>);
 
 impl Scope {
-    pub fn new(app: &AppState, path: &str) -> Result<Self, ToolError> {
-        let roots = app.guard.roots();
+    pub fn new(app: &ToolCtx, path: &str) -> Result<Self, ToolError> {
+        let roots = app.view.guard.roots();
         if roots.len() > 1 && matches!(path.trim(), "" | "." | "./") {
             let outer = |r: &Path| !roots.iter().any(|(_, o)| o != r && r.starts_with(o));
             return Ok(Self(
@@ -295,7 +315,10 @@ impl Scope {
                     .collect(),
             ));
         }
-        Ok(Self(vec![app.guard.resolve(path, Intent::Existing)?]))
+        Ok(Self(vec![app
+            .view
+            .guard
+            .resolve(path, Intent::Existing)?]))
     }
 
     /// The path itself, when the scope is one path.
@@ -341,22 +364,27 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     serde_json::from_value(args).map_err(|e| ToolError::msg(format!("invalid arguments: {e}")))
 }
 
-pub fn server_info(app: &AppState) -> String {
+pub fn server_info(app: &AppState, view: &View) -> String {
     let mut s = String::from("workbench-mcp ");
     s.push_str(env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(
-        s,
-        "\nmode: {}\nroots ('@name/path' picks one; a relative path goes to the root that has it):",
-        match app.cfg.server.mode {
+    s.push_str(
+        "\nPaths: '@project/path'; a relative path goes to the project that has it \
+         (with one project, to that project). A command's cwd picks the workspace whose rules apply.\n",
+    );
+    for w in &view.workspaces {
+        let mode = match w.mode {
             Mode::ReadOnly => "read_only",
             Mode::ReadWrite => "read_write",
+        };
+        let _ = writeln!(s, "workspace {} ({mode}):", w.name);
+        for (n, p) in &w.projects {
+            let _ = writeln!(s, "  @{n} = {}", p.display());
         }
-    );
-    for (n, p) in app.guard.roots() {
-        let _ = writeln!(s, "  @{n} = {}", p.display());
+        s.push_str("  commands:\n");
+        for line in w.policy.describe(w.mode).lines() {
+            let _ = writeln!(s, "  {line}");
+        }
     }
-    s.push_str("commands:\n");
-    s.push_str(&app.policy.describe(app.cfg.server.mode));
     s.push_str(&app.cfg.limits.summary());
     s.push_str("secrets (.env, keys, .git internals…) are hidden from file tools.\n");
     s
@@ -364,46 +392,41 @@ pub fn server_info(app: &AppState) -> String {
 
 /// Dispatch a tool call. Returns (text, is_error). Filesystem tools run on the
 /// blocking pool so a big search never stalls the async runtime.
-pub async fn call(
-    app: &crate::server::App,
-    name: &str,
-    args: Value,
-    client_id: &str,
-    sid: Option<&str>,
-) -> (String, bool) {
+pub async fn call(ctx: &ToolCtx, name: &str, args: Value) -> (String, bool) {
     let args = if args.is_null() { json!({}) } else { args };
     let Some(def) = DEFS.iter().find(|d| d.name == name) else {
         return (format!("unknown tool '{name}'"), true);
     };
-    if !available(def, app) {
+    if !available(def, ctx, &ctx.view) {
+        let why = if def.write {
+            "every workspace you were granted is read-only"
+        } else {
+            "it is turned off or nothing is allowed"
+        };
         return (
-            format!("tool '{name}' is disabled in this server mode"),
+            format!("error: tool '{name}' is not available: {why}"),
             true,
         );
     }
     let touched = touched_paths(name, &args);
     let command = command_label(name, &args);
     let res: ToolResult = match name {
-        "server_info" => Ok(server_info(app)),
+        "server_info" => Ok(server_info(ctx, &ctx.view)),
         "run_command" => match parse(args) {
-            Ok(a) => exec::run_command(app, a).await,
+            Ok(a) => exec::run_command(ctx, a).await,
             Err(e) => Err(e),
         },
         "read_output" => match parse(args) {
-            Ok(a) => exec::read_output(app, a).await,
+            Ok(a) => exec::read_output(ctx, a).await,
             Err(e) => Err(e),
         },
         _ => {
-            let app2 = app.clone();
+            let c = ctx.clone();
             let name2 = name.to_string();
-            let cid = client_id.to_string();
-            let sid2 = sid.map(String::from);
-            match app.tool_sem.acquire().await {
-                Ok(_permit) => tokio::task::spawn_blocking(move || {
-                    sync_call(&app2, &name2, args, &cid, sid2.as_deref())
-                })
-                .await
-                .unwrap_or_else(|_| Err(ToolError::msg("internal error"))),
+            match ctx.tool_sem.acquire().await {
+                Ok(_permit) => tokio::task::spawn_blocking(move || sync_call(&c, &name2, args))
+                    .await
+                    .unwrap_or_else(|_| Err(ToolError::msg("internal error"))),
                 Err(_) => Err(ToolError::msg("server is shutting down")),
             }
         }
@@ -414,11 +437,15 @@ pub async fn call(
             if name == "apply_patch" {
                 files = patched_paths(t);
             }
-            let app2 = app.clone();
-            let cid = client_id.to_string();
-            let sid2 = sid.map(String::from);
+            let c = ctx.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                session::record(&app2, &cid, sid2.as_deref(), &files, command.as_deref())
+                session::record(
+                    &c,
+                    &c.client_id,
+                    c.sid.as_deref(),
+                    &files,
+                    command.as_deref(),
+                )
             })
             .await;
         }
@@ -428,7 +455,7 @@ pub async fn call(
         Err(ToolError::Msg(m)) => (format!("error: {m}"), true),
         Err(ToolError::Output(t)) => (t, true),
     };
-    let max = app.cfg.limits.max_output_chars;
+    let max = ctx.cfg.limits.max_output_chars;
     if text.len() > max {
         let cut = crate::util::floor_boundary(&text, max - 80);
         text.truncate(cut);
@@ -498,28 +525,22 @@ fn command_label(name: &str, args: &Value) -> Option<String> {
     })
 }
 
-fn sync_call(
-    app: &AppState,
-    name: &str,
-    args: Value,
-    client_id: &str,
-    sid: Option<&str>,
-) -> ToolResult {
+fn sync_call(c: &ToolCtx, name: &str, args: Value) -> ToolResult {
     match name {
         "session_memory" => {
-            parse(args).and_then(|a| session::session_memory(app, a, client_id, sid))
+            parse(args).and_then(|a| session::session_memory(c, a, &c.client_id, c.sid.as_deref()))
         }
-        "agent_context" => parse(args).and_then(|a| context::agent_context(app, a, client_id)),
-        "apply_patch" => parse(args).and_then(|a| patch::apply_patch(app, a)),
-        "hash_files" => parse(args).and_then(|a| patch::hash_files(app, a)),
-        "list_dir" => parse(args).and_then(|a| fs::list_dir(app, a)),
-        "read_file" => parse(args).and_then(|a| fs::read_file(app, a)),
-        "search" => parse(args).and_then(|a| search::search(app, a)),
-        "outline" => parse(args).and_then(|a| outline::outline(app, a)),
-        "find_files" => parse(args).and_then(|a| fs::find_files(app, a)),
-        "edit_file" => parse(args).and_then(|a| fs::edit_file(app, a)),
-        "write_file" => parse(args).and_then(|a| fs::write_file(app, a)),
-        "file_op" => parse(args).and_then(|a| fileop::file_op(app, a)),
+        "agent_context" => parse(args).and_then(|a| context::agent_context(c, a, &c.client_id)),
+        "apply_patch" => parse(args).and_then(|a| patch::apply_patch(c, a)),
+        "file_info" => parse(args).and_then(|a| fs::file_info(c, a)),
+        "list_dir" => parse(args).and_then(|a| fs::list_dir(c, a)),
+        "read_file" => parse(args).and_then(|a| fs::read_file(c, a)),
+        "search" => parse(args).and_then(|a| search::search(c, a)),
+        "outline" => parse(args).and_then(|a| outline::outline(c, a)),
+        "find_files" => parse(args).and_then(|a| fs::find_files(c, a)),
+        "edit_file" => parse(args).and_then(|a| fs::edit_file(c, a)),
+        "write_file" => parse(args).and_then(|a| fs::write_file(c, a)),
+        "file_op" => parse(args).and_then(|a| fileop::file_op(c, a)),
         _ => Err(ToolError::msg("unknown tool")),
     }
 }

@@ -6,9 +6,9 @@ use ignore::WalkBuilder;
 use serde::Deserialize;
 
 use super::fs::{make_parent, rename_noreplace};
+use super::ToolCtx;
 use super::{ToolError, ToolResult};
 use crate::policy::path::{Intent, Resolved};
-use crate::server::AppState;
 use crate::util::human_size;
 
 /// Most entries a directory move, copy or delete may hold.
@@ -26,7 +26,7 @@ pub struct FileOpArgs {
     recursive: bool,
 }
 
-pub fn file_op(app: &AppState, a: FileOpArgs) -> ToolResult {
+pub fn file_op(app: &ToolCtx, a: FileOpArgs) -> ToolResult {
     match a.action.as_str() {
         "mkdir" => mkdir(app, &a.path),
         "delete" => delete(app, &a.path, a.recursive),
@@ -46,8 +46,8 @@ pub fn file_op(app: &AppState, a: FileOpArgs) -> ToolResult {
     }
 }
 
-fn show(app: &AppState, r: &Resolved) -> String {
-    r.display(&app.guard)
+fn show(app: &ToolCtx, r: &Resolved) -> String {
+    r.display(&app.view.guard)
 }
 
 /// What a directory tree holds, after checking every entry is allowed.
@@ -58,7 +58,7 @@ struct Tree {
     links: usize,
 }
 
-fn scan(app: &AppState, root: &Path) -> Result<Tree, ToolError> {
+fn scan(app: &ToolCtx, root: &Path) -> Result<Tree, ToolError> {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(app.cfg.limits.walk_budget_secs);
     let mut t = Tree {
@@ -79,11 +79,11 @@ fn scan(app: &AppState, root: &Path) -> Result<Tree, ToolError> {
             ));
         }
         let p = entry.path();
-        if !app.guard.allowed_abs(p) {
+        if !app.view.guard.allowed_abs(p) {
             return Err(ToolError::msg(format!(
                 "{} holds a protected entry ({}); refused",
-                app.guard.display_abs(root),
-                app.guard.display_abs(p)
+                app.view.guard.display_abs(root),
+                app.view.guard.display_abs(p)
             )));
         }
         match entry.file_type() {
@@ -96,7 +96,7 @@ fn scan(app: &AppState, root: &Path) -> Result<Tree, ToolError> {
             _ => {
                 return Err(ToolError::msg(format!(
                     "{} is a special file; refused",
-                    app.guard.display_abs(p)
+                    app.view.guard.display_abs(p)
                 )))
             }
         }
@@ -104,20 +104,22 @@ fn scan(app: &AppState, root: &Path) -> Result<Tree, ToolError> {
     Ok(t)
 }
 
-fn mkdir(app: &AppState, path: &str) -> ToolResult {
-    let r = app.guard.resolve(path, Intent::Create)?;
+fn mkdir(app: &ToolCtx, path: &str) -> ToolResult {
+    let r = app.view.guard.resolve(path, Intent::Create)?;
+    app.view.guard.check_write(r.root)?;
     match std::fs::symlink_metadata(&r.abs) {
         Ok(m) if m.is_dir() => return Ok(format!("{}/ already exists", show(app, &r))),
         Ok(_) => return Err(ToolError::msg("exists and is not a directory")),
         Err(_) => {}
     }
-    make_parent(&app.guard, &r.abs)?;
+    make_parent(&app.view.guard, &r.abs)?;
     std::fs::create_dir(&r.abs).map_err(ToolError::io)?;
     Ok(format!("created {}/", show(app, &r)))
 }
 
-fn delete(app: &AppState, path: &str, recursive: bool) -> ToolResult {
-    let r = app.guard.resolve_entry(path, Intent::Existing)?;
+fn delete(app: &ToolCtx, path: &str, recursive: bool) -> ToolResult {
+    let r = app.view.guard.resolve_entry(path, Intent::Existing)?;
+    app.view.guard.check_write(r.root)?;
     let meta = std::fs::symlink_metadata(&r.abs).map_err(ToolError::io)?;
     if !meta.is_dir() {
         std::fs::remove_file(&r.abs).map_err(ToolError::io)?;
@@ -153,13 +155,14 @@ fn delete(app: &AppState, path: &str, recursive: bool) -> ToolResult {
 /// Source must exist, target is checked by the guard and must not exist
 /// unless `overwrite` replaces a file with a file.
 fn endpoints(
-    app: &AppState,
+    app: &ToolCtx,
     path: &str,
     to: &str,
     overwrite: bool,
 ) -> Result<(Resolved, Resolved, std::fs::Metadata), ToolError> {
-    let src = app.guard.resolve_entry(path, Intent::Existing)?;
-    let dst = app.guard.resolve_entry(to, Intent::Create)?;
+    let src = app.view.guard.resolve_entry(path, Intent::Existing)?;
+    let dst = app.view.guard.resolve_entry(to, Intent::Create)?;
+    app.view.guard.check_write(dst.root)?;
     if src.abs == dst.abs {
         return Err(ToolError::msg("source and target are the same"));
     }
@@ -180,12 +183,13 @@ fn endpoints(
             ));
         }
     }
-    make_parent(&app.guard, &dst.abs)?;
+    make_parent(&app.view.guard, &dst.abs)?;
     Ok((src, dst, meta))
 }
 
-fn move_path(app: &AppState, path: &str, to: &str, overwrite: bool) -> ToolResult {
+fn move_path(app: &ToolCtx, path: &str, to: &str, overwrite: bool) -> ToolResult {
     let (src, dst, meta) = endpoints(app, path, to, overwrite)?;
+    app.view.guard.check_write(src.root)?;
     let summary = if meta.is_dir() {
         let t = scan(app, &src.abs)?;
         format!("{} files", t.files + t.links)
@@ -221,7 +225,7 @@ fn move_path(app: &AppState, path: &str, to: &str, overwrite: bool) -> ToolResul
     ))
 }
 
-fn copy(app: &AppState, path: &str, to: &str, overwrite: bool) -> ToolResult {
+fn copy(app: &ToolCtx, path: &str, to: &str, overwrite: bool) -> ToolResult {
     let (src, dst, meta) = endpoints(app, path, to, overwrite)?;
     if meta.file_type().is_symlink() {
         return Err(ToolError::msg(

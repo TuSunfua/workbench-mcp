@@ -10,11 +10,12 @@ use axum::Json;
 use serde_json::{json, Value};
 
 use crate::server::App;
+use crate::tools::ToolCtx;
 
 pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Tools act on the owner's Linux machine, inside workspace roots. \
-Start with agent_context (the owner's rules; follow them) and session_memory (recall). \
+const INSTRUCTIONS: &str = "Tools act on the owner's Linux machine, inside the projects of the \
+workspaces you were granted (server_info lists them). Start with agent_context (the owner's rules; follow them) and session_memory (recall). \
 Navigate with outline, search and find_files, then read_file only the lines you need. \
 Edit with edit_file; move, copy or delete with file_op. For bigger changes, if you have a sandbox, clone at `git rev-parse HEAD`, \
 apply `git diff HEAD`, work and test there, then send one apply_patch. \
@@ -119,6 +120,11 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     let Some(rec) = app.store.validate_access(token) else {
         return unauthorized(&app, Some("invalid_token"));
     };
+    // No granted workspace left (removed from the config, or a token from
+    // before workspaces): connect again to pick some.
+    let Some(view) = app.workspaces.view(&rec.workspaces) else {
+        return unauthorized(&app, Some("invalid_token"));
+    };
     if let Some(v) = headers
         .get("mcp-protocol-version")
         .and_then(|v| v.to_str().ok())
@@ -158,7 +164,14 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
         sid = Some(s.clone());
         new_sid = Some(s);
     }
-    let mut resp = respond(&app, msg, &rec.client_id, sid.as_deref()).await;
+    let ctx = ToolCtx {
+        app: app.clone(),
+        view,
+        client_id: rec.client_id,
+        family: rec.family,
+        sid,
+    };
+    let mut resp = respond(&ctx, msg).await;
     if let Some(s) = new_sid {
         if let Ok(v) = header::HeaderValue::from_str(&s) {
             resp.headers_mut().insert("mcp-session-id", v);
@@ -167,7 +180,7 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     resp
 }
 
-async fn respond(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> Response {
+async fn respond(ctx: &ToolCtx, msg: Value) -> Response {
     match msg {
         Value::Array(items) => {
             if items.is_empty() || items.len() > 50 {
@@ -179,7 +192,7 @@ async fn respond(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> R
             }
             let mut out = Vec::new();
             for m in items {
-                if let Some(r) = process(app, m, client_id, sid).await {
+                if let Some(r) = process(ctx, m).await {
                     out.push(r);
                 }
             }
@@ -189,14 +202,15 @@ async fn respond(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> R
                 Json(Value::Array(out)).into_response()
             }
         }
-        m => match process(app, m, client_id, sid).await {
+        m => match process(ctx, m).await {
             Some(r) => Json(r).into_response(),
             None => StatusCode::ACCEPTED.into_response(),
         },
     }
 }
 
-async fn process(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> Option<Value> {
+async fn process(ctx: &ToolCtx, msg: Value) -> Option<Value> {
+    let (app, client_id) = (&ctx.app, ctx.client_id.as_str());
     let Some(obj) = msg.as_object() else {
         return Some(rpc_error(Value::Null, -32600, "invalid request"));
     };
@@ -238,7 +252,7 @@ async fn process(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> O
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(crate::tools::list(app)),
+        "tools/list" => Ok(crate::tools::list(app, &ctx.view)),
         "tools/call" => {
             let name = params
                 .get("name")
@@ -249,7 +263,7 @@ async fn process(app: &App, msg: Value, client_id: &str, sid: Option<&str>) -> O
             if app.tool_rate.hit() {
                 let summary = summarize(&args);
                 let t = Instant::now();
-                let (text, is_error) = crate::tools::call(app, &name, args, client_id, sid).await;
+                let (text, is_error) = crate::tools::call(ctx, &name, args).await;
                 app.audit.log(
                     "tool",
                     json!({

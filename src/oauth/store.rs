@@ -21,6 +21,10 @@ struct RefreshRec {
     client_id: String,
     family: String,
     scope: String,
+    /// Workspaces the owner granted at approval; empty for tokens issued
+    /// before workspaces existed, which must connect again.
+    #[serde(default)]
+    workspaces: Vec<String>,
     expires_at: u64,
     used: bool,
 }
@@ -30,6 +34,8 @@ pub struct AccessRec {
     pub client_id: String,
     pub family: String,
     pub scope: String,
+    #[serde(default)]
+    pub workspaces: Vec<String>,
     pub expires_at: u64,
 }
 
@@ -48,6 +54,8 @@ pub struct Pending {
     pub code_challenge: String,
     pub scope: String,
     pub created: u64,
+    /// Set when the owner approves.
+    pub workspaces: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +64,7 @@ struct CodeRec {
     redirect_uri: String,
     code_challenge: String,
     scope: String,
+    workspaces: Vec<String>,
     expires_at: u64,
 }
 
@@ -72,6 +81,13 @@ pub struct Store {
     pub access_ttl: u64,
     pub refresh_ttl: u64,
     pub max_clients: usize,
+}
+
+pub struct Connector {
+    pub client: Client,
+    /// Live token families (approvals).
+    pub connections: usize,
+    pub workspaces: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -276,13 +292,21 @@ impl Store {
                 redirect_uri: p.redirect_uri.clone(),
                 code_challenge: p.code_challenge.clone(),
                 scope: p.scope.clone(),
+                workspaces: p.workspaces.clone(),
                 expires_at: now + CODE_TTL,
             },
         );
         code
     }
 
-    fn mint(&self, g: &mut Inner, client_id: &str, family: &str, scope: &str) -> TokenResponse {
+    fn mint(
+        &self,
+        g: &mut Inner,
+        client_id: &str,
+        family: &str,
+        scope: &str,
+        workspaces: &[String],
+    ) -> TokenResponse {
         let now = now_secs();
         let access = random_token(32);
         let refresh = random_token(32);
@@ -292,6 +316,7 @@ impl Store {
                 client_id: client_id.into(),
                 family: family.into(),
                 scope: scope.into(),
+                workspaces: workspaces.to_vec(),
                 expires_at: now + self.access_ttl,
             },
         );
@@ -301,6 +326,7 @@ impl Store {
                 client_id: client_id.into(),
                 family: family.into(),
                 scope: scope.into(),
+                workspaces: workspaces.to_vec(),
                 expires_at: now + self.refresh_ttl,
                 used: false,
             },
@@ -367,7 +393,7 @@ impl Store {
             }
         }
         let family = random_token(12);
-        let resp = self.mint(&mut g, client_id, &family, &rec.scope);
+        let resp = self.mint(&mut g, client_id, &family, &rec.scope, &rec.workspaces);
         self.save(&mut g);
         Ok(resp)
     }
@@ -402,6 +428,11 @@ impl Store {
         if rec.expires_at <= now_secs() {
             return Err(GrantError::InvalidGrant("refresh token expired"));
         }
+        if rec.workspaces.is_empty() {
+            return Err(GrantError::InvalidGrant(
+                "approved before workspaces existed; connect again",
+            ));
+        }
         if let Some(r) = g.p.refresh.get_mut(&h) {
             r.used = true;
         }
@@ -422,7 +453,7 @@ impl Store {
                 g.p.refresh.remove(k);
             }
         }
-        let resp = self.mint(&mut g, client_id, &rec.family, &rec.scope);
+        let resp = self.mint(&mut g, client_id, &rec.family, &rec.scope, &rec.workspaces);
         self.save(&mut g);
         Ok(resp)
     }
@@ -434,6 +465,45 @@ impl Store {
             return None;
         }
         Some(rec.clone())
+    }
+
+    /// Sign out one connector: drop the client and all its tokens.
+    pub fn revoke_client(&self, client_id: &str) -> bool {
+        let mut g = lock(&self.inner);
+        let known = g.p.clients.remove(client_id).is_some();
+        g.p.refresh.retain(|_, r| r.client_id != client_id);
+        g.p.access.retain(|_, a| a.client_id != client_id);
+        g.codes.retain(|_, c| c.client_id != client_id);
+        self.save(&mut g);
+        known
+    }
+
+    /// Every client with the workspaces its live connections were granted.
+    pub fn connectors(&self) -> Vec<Connector> {
+        let g = lock(&self.inner);
+        let now = now_secs();
+        let mut out: Vec<Connector> =
+            g.p.clients
+                .values()
+                .map(|c| {
+                    let live: Vec<&RefreshRec> =
+                        g.p.refresh
+                            .values()
+                            .filter(|r| r.client_id == c.client_id && !r.used && r.expires_at > now)
+                            .collect();
+                    let mut workspaces: Vec<String> =
+                        live.iter().flat_map(|r| r.workspaces.clone()).collect();
+                    workspaces.sort();
+                    workspaces.dedup();
+                    Connector {
+                        client: c.clone(),
+                        connections: live.len(),
+                        workspaces,
+                    }
+                })
+                .collect();
+        out.sort_by_key(|c| c.client.created_at);
+        out
     }
 
     pub fn revoke_all(&self) {
@@ -465,6 +535,7 @@ mod tests {
             code_challenge: sha256_b64(&verifier),
             scope: "mcp".into(),
             created: now_secs(),
+            workspaces: vec!["w".into()],
         };
         let code = s.issue_code(&p);
         let t = s
@@ -489,6 +560,7 @@ mod tests {
             code_challenge: sha256_b64(&"b".repeat(50)),
             scope: "mcp".into(),
             created: now_secs(),
+            workspaces: vec!["w".into()],
         };
         let code = s.issue_code(&p);
         assert_eq!(
@@ -537,6 +609,37 @@ mod tests {
     }
 
     #[test]
+    fn grants_follow_tokens_and_revoke_one_connector() {
+        let s = Store::open(None, 3600, 3600, 5).unwrap();
+        let (a, ta) = flow(&s);
+        let (b, tb) = flow(&s);
+        assert_eq!(
+            s.validate_access(&ta.access_token).unwrap().workspaces,
+            ["w"]
+        );
+        let t2 = s.refresh(&ta.refresh_token, &a).unwrap();
+        assert_eq!(
+            s.validate_access(&t2.access_token).unwrap().workspaces,
+            ["w"]
+        );
+        assert_eq!(s.connectors().len(), 2);
+        assert!(s.revoke_client(&a));
+        assert!(s.validate_access(&t2.access_token).is_none());
+        assert!(s.validate_access(&tb.access_token).is_some());
+        assert_eq!(s.connectors()[0].client.client_id, b);
+    }
+
+    #[test]
+    fn tokens_from_before_workspaces_must_reconnect() {
+        let s = Store::open(None, 3600, 3600, 5).unwrap();
+        let (a, t) = flow(&s);
+        for r in lock(&s.inner).p.refresh.values_mut() {
+            r.workspaces.clear();
+        }
+        assert!(s.refresh(&t.refresh_token, &a).is_err());
+    }
+
+    #[test]
     fn pending_is_bounded_without_wiping() {
         let s = Store::open(None, 3600, 3600, 5).unwrap();
         let mk = |created| Pending {
@@ -546,6 +649,7 @@ mod tests {
             code_challenge: "x".into(),
             scope: "mcp".into(),
             created,
+            workspaces: vec![],
         };
         let now = now_secs();
         let first = s.create_pending(mk(now - 5));

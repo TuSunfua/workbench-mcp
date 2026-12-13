@@ -1,67 +1,74 @@
 # workbench-mcp
 
-A Rust MCP server that runs on your own Linux machine and lets AI agents (Claude on claude.ai, Claude Duet and Claude Code, or Codex, Gemini CLI, Cursor, VS Code…) read, search and edit code and run dev commands in folders you allow. It is reached through **Cloudflare Tunnel**, so no port is opened on your machine.
+A Rust MCP server that runs on your own Linux machine and lets AI agents read, search and edit code and run dev commands in folders you allow. Any MCP client with OAuth works (Claude, Codex, Gemini CLI, Cursor, VS Code…); Claude is the best tested. It is reached through **Cloudflare Tunnel**, so no port is opened on your machine.
 
 ```
-Agent ──HTTPS──> Cloudflare ──tunnel──> cloudflared ──> 127.0.0.1:8787 workbench-mcp ──> your code
+Agent ──HTTPS──> Cloudflare ──tunnel──> cloudflared ──> 127.0.0.1:8787 workbench-mcp ──> your projects
 ```
 
-- **Secure:** built-in OAuth 2.1. You approve each connection with your password and a TOTP code on the server's own page. No secret ever passes through a chat.
-- **Safe:** every file operation stays inside the workspaces; `..`, escaping symlinks, `.env`, keys and `.git` internals are blocked. Commands run without a shell, from an allowlist, with a timeout, and are killed as a process group. Read-only by default, with a kill switch and an audit log.
-- **Token-efficient:** line-range reads, outlines, grouped search, exact-string edits or one diff for many files, head + tail of long output, and short tool descriptions (~7 KB for 15 tools).
+- **Secure:** built-in OAuth 2.1. You approve each connection with your password and a TOTP code on the server's own page, and pick which workspaces it may use. No secret ever passes through a chat.
+- **Safe:** file tools stay inside the granted projects; `..`, escaping symlinks, `.env`, keys and `.git` internals are blocked. Commands run without a shell, from a per-workspace allowlist, with a timeout. Read-only by default, with a kill switch and an audit log.
+- **Token-efficient:** line-range reads, outlines, grouped search, exact-string edits or one diff for many files, head + tail of long output, short tool descriptions (~7 KB for 15 tools).
 - **Fast and small:** ~5 MB binary, ~7 MB RAM when idle.
 
-Linux only (x86_64, ARM64). Docker works anywhere, since the container is Linux.
+Linux only (x86_64, ARM64). Docker works anywhere.
 
 ## Quick start
 
 ```bash
 cargo build --release && sudo install -m 755 target/release/workbench-mcp /usr/local/bin/
-workbench-mcp init --public-url https://mcp.your-domain.com --workspace ~/code
+workbench-mcp init --public-url https://workbench.your-domain.com --project ~/code/api --project ~/code/web
 workbench-mcp serve
 ```
 
-Then route `mcp.your-domain.com` to `http://localhost:8787` with a tunnel ([docs/cloudflare.md](docs/cloudflare.md)) and add the connector `https://mcp.your-domain.com/mcp` ([docs/agents.md](docs/agents.md)).
+1. Route `workbench.your-domain.com` to `http://localhost:8787` with a tunnel ([docs/cloudflare.md](docs/cloudflare.md)).
+2. Add the connector **`https://workbench.your-domain.com/mcp`** in your agent ([docs/agents.md](docs/agents.md#connecting)).
+3. Approve it with your password and TOTP code.
 
-## Documentation
+## Workspaces and projects
 
-| Document | Contents |
-|---|---|
-| [Installation](docs/installation.md) | build, first setup, running locally, systemd, Docker |
-| [Cloudflare Tunnel](docs/cloudflare.md) | tunnel and route from the dashboard, hardening |
-| [Agents](docs/agents.md) | connecting agents, the tools, workspaces, long commands |
-| [Configuration](docs/configuration.md) | `config.toml` sections and limits |
-| [Security](docs/security.md) | security design and threat model |
-| [Architecture](docs/architecture.md) | modules, request flow, design decisions |
-| [Conventions](docs/conventions.md) | rules for changing this code |
+A **project** is a folder an agent may work in. A **workspace** groups projects with one mode (`read_only` / `read_write`) and one command allowlist. When you approve a connector you tick the workspaces it may use; it never sees the others. Inside its workspaces an agent may use every project at once, addressing files as `@project/path`.
+
+```toml
+[[workspace]]
+name = "personal"
+mode = "read_write"
+projects = ["~/code/api", "~/code/web"]
+
+[[workspace]]
+name = "client"
+projects = [{ name = "client-app", path = "~/work/app" }]
+```
+
+Every workspace starts with the standard git rules; add or remove programs per workspace. Details: [docs/configuration.md](docs/configuration.md), [docs/commands.md](docs/commands.md).
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `workbench-mcp init` | first setup: write the config (`--public-url`, `--workspace`), set password and TOTP |
+| `workbench-mcp init` | first setup: write the config (`--public-url`, `--workspace`, `--project`), set password and TOTP |
 | `workbench-mcp serve` | run the server in the foreground |
-| `workbench-mcp check` | validate the config; print the connector URL, workspaces, commands, limits, lock state |
-| `workbench-mcp passwd` | new password and TOTP secret; a running server uses them at the next login |
-| `workbench-mcp logout` | sign out every agent (revoke all tokens) |
-| `workbench-mcp lock` | kill switch: refuse every request and stop running commands |
-| `workbench-mcp unlock` | turn the kill switch off |
-| `workbench-mcp memory list` | per-connector session memory; also `memory show <id>`, `memory clear <id>` or `--all` |
+| `workbench-mcp check` | validate the config; print the connector URL, workspaces, commands, limits |
+| `workbench-mcp passwd` | new password and TOTP secret |
+| `workbench-mcp connectors list` | connected agents with their id and workspaces |
+| `workbench-mcp connectors revoke <id>…` | sign out some connectors, or every one with `--all` |
+| `workbench-mcp lock` / `unlock` | kill switch: refuse every request and stop running commands |
+| `workbench-mcp memory list` | agents' session notes; also `memory show <id>`, `memory clear <id>` or `--all` |
 
-Common option: `-c, --config <file>` (or `WORKBENCH_MCP_CONFIG`). `init` and `passwd` accept `--password-stdin` and `--no-totp` (not recommended). Every command has `--help`.
+`-c, --config <file>` (or `WORKBENCH_MCP_CONFIG`) works everywhere; every command has `--help`. Management commands work while the server runs.
 
-Password or phone lost: `workbench-mcp passwd`, then `workbench-mcp logout`. An agent doing something odd: `workbench-mcp lock`, read `audit.log`, then `unlock`.
+Lost your phone or password: `passwd`, then `connectors revoke --all`. An agent doing something odd: `lock`, read `audit.log`, then `unlock`.
 
-## Tools
+## Documentation
 
-`server_info`, `agent_context`, `session_memory`, `list_dir`, `outline`, `read_file`, `search`, `find_files`, `hash_files`, `run_command`, `read_output`, `edit_file`, `apply_patch`, `write_file`, `file_op`. The last four need `mode = "read_write"`. Details in [docs/agents.md](docs/agents.md).
+| Document | Contents |
+|---|---|
+| [Installation](docs/installation.md) | build, first setup, systemd, Docker |
+| [Cloudflare Tunnel](docs/cloudflare.md) | tunnel, route, hardening |
+| [Agents](docs/agents.md) | connecting agents, the tools, paths, long commands |
+| [Configuration](docs/configuration.md) | `config.toml`, workspaces, limits |
+| [Commands](docs/commands.md) | command allowlist rules and the standard set |
+| [Security](docs/security.md) | design and threat model |
+| [Architecture](docs/architecture.md) | modules and request flow |
 
-## Development
-
-```bash
-cargo test                                   # 52 unit + 11 e2e
-cargo clippy --all-targets -- -D warnings
-cargo fmt
-```
-
-CI runs fmt, clippy and the tests on every push. Read [docs/conventions.md](docs/conventions.md) before changing code.
+Contributing (this project is written mostly by AI agents): start with [AGENTS.md](AGENTS.md).

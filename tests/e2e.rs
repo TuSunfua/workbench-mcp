@@ -31,6 +31,11 @@ fn setup() -> Env {
 }
 
 fn setup_with(extra: &str) -> Env {
+    setup_full("[[workspace]]\nname = \"ws\"\npath = \"{WS}\"\n", extra)
+}
+
+/// `workspaces` and `extra` are TOML; {WS} is the main project, {TMP} the temp dir.
+fn setup_full(workspaces: &str, extra: &str) -> Env {
     let t = tempfile::tempdir().unwrap();
     let ws = t.path().join("ws");
     let data = t.path().join("data");
@@ -44,16 +49,18 @@ fn setup_with(extra: &str) -> Env {
     .unwrap();
     std::fs::write(ws.join(".env"), "SECRET=topsecret\n").unwrap();
     std::fs::write(t.path().join("outside.txt"), "outside\n").unwrap();
+    let fill = |x: &str| {
+        x.replace("{WS}", &ws.display().to_string())
+            .replace("{TMP}", &t.path().display().to_string())
+    };
     let toml = format!(
-        "[server]\npublic_url = \"https://{HOST}\"\ndata_dir = \"{}\"\nmode = \"read_write\"\n\
-         [[workspace]]\nname = \"ws\"\npath = \"{}\"\n{}\n{}",
+        "[server]\npublic_url = \"https://{HOST}\"\ndata_dir = \"{}\"\nmode = \"read_write\"\n{}\n{}",
         data.display(),
-        ws.display(),
-        workbench_mcp::config::DEFAULT_COMMANDS_TOML,
-        extra.replace("{TMP}", &t.path().display().to_string())
+        fill(workspaces),
+        fill(extra)
     );
-    let cfg: Config = toml::from_str(&toml).unwrap();
-    cfg.validate().unwrap();
+    let mut cfg: Config = toml::from_str(&toml).unwrap();
+    cfg.finish().unwrap();
     let key = workbench_mcp::util::random_bytes(20);
     let secrets = Secrets::from_parts(AuthFile {
         password_hash: hash_password(PASSWORD).unwrap(),
@@ -130,6 +137,15 @@ async fn tool(app: &axum::Router, token: &str, name: &str, args: Value) -> (Stri
 
 /// Runs the whole OAuth dance and returns (client_id, access, refresh).
 async fn connect(e: &Env, step_offset: u64) -> (String, String, String) {
+    connect_with(e, step_offset, &[]).await
+}
+
+/// Like `connect`, ticking the given workspaces (`("ws_name", "on")`) on the approval page.
+async fn connect_with(
+    e: &Env,
+    step_offset: u64,
+    grant: &[(&str, &str)],
+) -> (String, String, String) {
     // DCR with a foreign redirect is refused.
     let (s, _, _) = send(
         &e.app,
@@ -194,19 +210,46 @@ async fn connect(e: &Env, step_offset: u64) -> (String, String, String) {
         .unwrap()
         .to_string();
 
-    // Wrong password with the right code: refused, and the code stays usable.
     let code = format!("{:06}", totp_code(&e.key, now_secs() / 30 + step_offset));
+    if !grant.is_empty() {
+        // With several workspaces, ticking none is refused before the password is checked.
+        assert!(html.contains("name='ws_"), "{html}");
+        let (s, _, html) = send(
+            &e.app,
+            req("POST", "/authorize")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("origin", format!("https://{HOST}"))
+                .body(Body::from(form(&[
+                    ("pending", pending.as_str()),
+                    ("password", PASSWORD),
+                    ("totp", &code),
+                    ("action", "approve"),
+                ])))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(html.contains("Pick at least one workspace."), "{html}");
+    }
+
+    // Wrong password with the right code: refused, and the code stays usable.
     let (s, _, html) = send(
         &e.app,
         req("POST", "/authorize")
             .header("content-type", "application/x-www-form-urlencoded")
             .header("origin", format!("https://{HOST}"))
-            .body(Body::from(form(&[
-                ("pending", &pending),
-                ("password", "nope"),
-                ("totp", &code),
-                ("action", "approve"),
-            ])))
+            .body(Body::from(form(
+                &[
+                    &[
+                        ("pending", pending.as_str()),
+                        ("password", "nope"),
+                        ("totp", &code),
+                        ("action", "approve"),
+                    ],
+                    grant,
+                ]
+                .concat(),
+            )))
             .unwrap(),
     )
     .await;
@@ -219,12 +262,18 @@ async fn connect(e: &Env, step_offset: u64) -> (String, String, String) {
         req("POST", "/authorize")
             .header("content-type", "application/x-www-form-urlencoded")
             .header("origin", format!("https://{HOST}"))
-            .body(Body::from(form(&[
-                ("pending", &pending),
-                ("password", PASSWORD),
-                ("totp", &code),
-                ("action", "approve"),
-            ])))
+            .body(Body::from(form(
+                &[
+                    &[
+                        ("pending", pending.as_str()),
+                        ("password", PASSWORD),
+                        ("totp", &code),
+                        ("action", "approve"),
+                    ],
+                    grant,
+                ]
+                .concat(),
+            )))
             .unwrap(),
     )
     .await;
@@ -557,7 +606,7 @@ async fn full_flow() {
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    // lock + logout with a fresh connection.
+    // lock + revoke with a fresh connection.
     let (_, access3, _) = connect(&e, 1).await;
     std::fs::write(e.data.join("DISABLED"), "1").unwrap();
     let (s, _, _) = send(
@@ -570,7 +619,7 @@ async fn full_flow() {
     .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     std::fs::remove_file(e.data.join("DISABLED")).unwrap();
-    std::fs::write(e.data.join("REVOKE"), "1").unwrap();
+    std::fs::write(e.data.join("REVOKE"), "all").unwrap();
     let (s, _, _) = send(
         &e.app,
         req("POST", "/mcp")
@@ -900,12 +949,16 @@ diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b
     let (t, _) = tool(
         &e.app,
         &access,
-        "hash_files",
-        json!({"paths":["src/lib.rs", ".env", "nope"]}),
+        "file_info",
+        json!({"paths":["src/lib.rs", ".env", "nope", "src"]}),
     )
     .await;
     assert!(
-        t.contains("src/lib.rs") && t.contains("denied") && t.contains("nope"),
+        t.contains("src/lib.rs")
+            && t.contains("denied")
+            && t.contains("missing      nope")
+            && t.contains("dir ")
+            && t.contains("src/"),
         "{t}"
     );
 }
@@ -1501,4 +1554,110 @@ async fn two_workspaces_are_equal() {
         txt.contains("  @ws = ") && txt.contains("  @two = ") && !txt.contains('*'),
         "{txt}"
     );
+}
+
+#[tokio::test]
+async fn connectors_see_only_their_workspaces() {
+    let e = setup_full(
+        "[[workspace]]\nname = \"main\"\nprojects = [{ name = \"ws\", path = \"{WS}\" }]\n\
+         [[workspace]]\nname = \"other\"\nmode = \"read_only\"\nprojects = [\"{TMP}/two\"]\n",
+        "",
+    );
+    let two = e.ws.parent().unwrap().join("two");
+    std::fs::write(two.join("notes.md"), "# Two\n").unwrap();
+
+    let (_, only_main, _) = connect_with(&e, 0, &[("ws_main", "on")]).await;
+    let (txt, _) = tool(&e.app, &only_main, "server_info", json!({})).await;
+    assert!(
+        txt.contains("workspace main (read_write)") && !txt.contains("other"),
+        "{txt}"
+    );
+    let (txt, err) = tool(
+        &e.app,
+        &only_main,
+        "read_file",
+        json!({"path":"@two/notes.md"}),
+    )
+    .await;
+    assert!(err && txt.contains("unknown project"), "{txt}");
+    let abs = two.join("notes.md").canonicalize().unwrap();
+    let (txt, err) = tool(
+        &e.app,
+        &only_main,
+        "read_file",
+        json!({"path": abs.to_string_lossy()}),
+    )
+    .await;
+    assert!(err && txt.contains("outside"), "{txt}");
+    // One project: plain relative paths.
+    let (txt, err) = tool(
+        &e.app,
+        &only_main,
+        "read_file",
+        json!({"path":"src/lib.rs"}),
+    )
+    .await;
+    assert!(!err && txt.contains("hello"), "{txt}");
+
+    let (_, both, _) = connect_with(&e, 1, &[("ws_main", "on"), ("ws_other", "on")]).await;
+    let (txt, err) = tool(&e.app, &both, "read_file", json!({"path":"@two/notes.md"})).await;
+    assert!(!err && txt.contains("# Two"), "{txt}");
+    let (txt, err) = tool(
+        &e.app,
+        &both,
+        "write_file",
+        json!({"path":"@two/x.md","content":"x"}),
+    )
+    .await;
+    assert!(
+        err && txt.contains("workspace 'other' is read-only"),
+        "{txt}"
+    );
+    let (txt, err) = tool(
+        &e.app,
+        &both,
+        "edit_file",
+        json!({"path":"@ws/src/lib.rs","old_string":"\"hello\"","new_string":"\"hi\""}),
+    )
+    .await;
+    assert!(!err, "{txt}");
+    if workbench_mcp::policy::command::which("git").is_some() {
+        let (txt, err) = tool(
+            &e.app,
+            &both,
+            "run_command",
+            json!({"program":"git","args":["add","."],"cwd":"@two"}),
+        )
+        .await;
+        assert!(
+            err && txt.contains("workspace 'other'") && txt.contains("read_only"),
+            "{txt}"
+        );
+        let (txt, err) = tool(
+            &e.app,
+            &both,
+            "run_command",
+            json!({"program":"git","args":["diff", abs.to_string_lossy()],"cwd":"@ws"}),
+        )
+        .await;
+        assert!(err && txt.contains("another workspace"), "{txt}");
+
+        let (txt, err) = tool(
+            &e.app,
+            &both,
+            "run_command",
+            json!({"program":"git","args":["status"],"cwd":"@ws","wait_secs":0}),
+        )
+        .await;
+        let id: u64 = txt
+            .split("id=")
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{txt} {err}"));
+        let (txt, err) = tool(&e.app, &only_main, "read_output", json!({"id": id})).await;
+        assert!(err && txt.contains("unknown"), "{txt}");
+        let (txt, _) = tool(&e.app, &both, "read_output", json!({"id": id})).await;
+        assert!(txt.contains("(exit "), "{txt}");
+    }
 }

@@ -67,7 +67,7 @@ impl CommandPolicy {
         let mut last_err = String::new();
         for c in candidates {
             if mode == Mode::ReadOnly && !c.rule.read_only {
-                last_err = "server is in read_only mode".into();
+                last_err = "read_only workspace: only read-only commands run here".into();
                 continue;
             }
             if !c.rule.subcommands.is_empty() {
@@ -197,12 +197,7 @@ mod tests {
     use super::*;
 
     fn policy() -> CommandPolicy {
-        let cfg: crate::config::Config = toml::from_str(&format!(
-            "[server]\npublic_url='https://x.example'\ndata_dir='/tmp/x'\n[[workspace]]\nname='w'\npath='/tmp'\n{}",
-            crate::config::DEFAULT_COMMANDS_TOML
-        ))
-        .unwrap();
-        CommandPolicy::new(&cfg.commands).unwrap()
+        CommandPolicy::new(&crate::config::standard_commands()).unwrap()
     }
 
     fn a(v: &[&str]) -> Vec<String> {

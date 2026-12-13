@@ -8,6 +8,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
 use serde::Deserialize;
 
+use super::ToolCtx;
 use super::{ToolError, ToolResult};
 use crate::config::ContextProfile;
 use crate::policy::path::{Intent, Resolved};
@@ -129,7 +130,7 @@ pub fn redact(text: &str) -> String {
 }
 
 struct Ctx<'a> {
-    app: &'a AppState,
+    app: &'a ToolCtx,
     profile: ContextProfile,
     /// Lexical (as configured, `~` expanded) and canonical agent home.
     home: Option<PathBuf>,
@@ -140,7 +141,7 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    fn new(app: &'a AppState, profile: ContextProfile) -> Result<Self, ToolError> {
+    fn new(app: &'a ToolCtx, profile: ContextProfile) -> Result<Self, ToolError> {
         let home = profile.home_dir.as_deref().map(crate::config::expand);
         Ok(Self {
             app,
@@ -189,15 +190,15 @@ impl<'a> Ctx<'a> {
             if let Some(rel) = rel {
                 let ok = self.user.is_match(&rel)
                     || (self.profile.claude_auto_memory && self.memory.is_match(&rel));
-                if !ok || self.app.guard.is_denied_rel(&rel) {
+                if !ok || self.app.view.guard.is_denied_rel(&rel) {
                     return None;
                 }
                 return Some((self.label_home(&rel), canon, meta.len()));
             }
         }
         // Inside a workspace: the normal guard (deny list, protected dirs).
-        if self.app.guard.allowed_abs(&canon) {
-            return Some((self.app.guard.display_abs(&canon), canon, meta.len()));
+        if self.app.view.guard.allowed_abs(&canon) {
+            return Some((self.app.view.guard.display_abs(&canon), canon, meta.len()));
         }
         None
     }
@@ -256,7 +257,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn project_entries(&self, r: Resolved, out: &mut Vec<Entry>) -> Result<(), ToolError> {
-        let root = self.app.guard.roots()[r.root].1.clone();
+        let root = self.app.view.guard.roots()[r.root].1.clone();
         let target = if r.abs.is_dir() {
             r.abs.clone()
         } else {
@@ -354,6 +355,7 @@ impl<'a> Ctx<'a> {
         }
         let rel = self
             .app
+            .view
             .guard
             .roots()
             .iter()
@@ -485,7 +487,7 @@ pub fn client_hints(app: &AppState, client_id: &str) -> Vec<String> {
     h
 }
 
-pub fn agent_context(app: &AppState, a: ContextArgs, client_id: &str) -> ToolResult {
+pub fn agent_context(app: &ToolCtx, a: ContextArgs, client_id: &str) -> ToolResult {
     let cc = &app.cfg.context;
     if !cc.enabled {
         return Err(ToolError::msg(
@@ -586,7 +588,7 @@ fn load_one(ctx: &Ctx, f: &str) -> ToolResult {
     } else if f.starts_with('/') {
         PathBuf::from(f)
     } else {
-        ctx.app.guard.resolve(f, Intent::Existing)?.abs
+        ctx.app.view.guard.resolve(f, Intent::Existing)?.abs
     };
     let Some((label, abs, size)) = ctx.allowed(&p) else {
         return Err(ToolError::msg(

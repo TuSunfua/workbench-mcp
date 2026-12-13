@@ -22,10 +22,10 @@ Then restart the server (`sudo systemctl restart workbench-mcp` with systemd).
 ## First setup
 
 ```bash
-workbench-mcp init --public-url https://mcp.your-domain.com --workspace ~/code
+workbench-mcp init --public-url https://workbench.your-domain.com --project ~/code/api --project ~/code/web
 ```
 
-- Repeat `--workspace` for more folders. Each folder is a root named after the folder.
+- `--project` is a folder agents may work in; repeat it. Projects are named after their folder. They go into one workspace, `default` (`--workspace` to name it). Add more workspaces in the config later ([configuration](configuration.md#workspaces-and-projects)).
 - You type a password of at least 12 characters. Only its Argon2id hash is stored.
 - The command prints a TOTP `secret:` line and an `otpauth://` URL. In your authenticator app (Aegis, Google Authenticator, 1Password…) add an account, choose manual entry and paste the secret. The app then shows the 6-digit code the approval page asks for. If you lose it, `workbench-mcp passwd` makes a new one.
 
@@ -38,7 +38,7 @@ Files it creates:
 | `~/.local/share/workbench-mcp/state.json` | OAuth clients and token hashes (a leaked file gives no usable token) |
 | `~/.local/share/workbench-mcp/audit.log` | who called which tool on which path or command; no file contents or tokens |
 
-The default is `mode = "read_only"`. Switch to `read_write` to let agents edit files and run write commands (git add, commit…). To allow `cargo test`, `npm test` and the like, uncomment the matching `[[command]]` rule, after reading the [threat model](security.md#threat-model).
+The default is `mode = "read_only"`. Set `mode = "read_write"` on a workspace to let agents edit files and run write commands (git add, commit…). Every workspace gets the standard git rules; to allow `cargo test`, `npm test` and the like, add a rule ([commands](commands.md)) after reading the [threat model](security.md#threat-model).
 
 ## Run locally
 
@@ -58,7 +58,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now workbench-mcp
 ```
 
-If your code is not under `~/code`, edit `ReadWritePaths=` in `/etc/systemd/system/workbench-mcp.service` to match your workspaces. Folders missing from that line are read-only.
+If your code is not under `~/code`, edit `ReadWritePaths=` in `/etc/systemd/system/workbench-mcp.service` to match your projects. Folders missing from that line are read-only.
 
 | Task | Command |
 |---|---|
@@ -68,7 +68,7 @@ If your code is not under `~/code`, edit `ReadWritePaths=` in `/etc/systemd/syst
 | Stop | `sudo systemctl stop workbench-mcp` |
 | Do not start at boot | `sudo systemctl disable --now workbench-mcp` |
 
-`passwd`, `logout`, `lock`, `unlock` and `memory` work while the server runs; no restart needed.
+`passwd`, `connectors`, `lock`, `unlock` and `memory` work while the server runs; no restart needed.
 
 ## Run with Docker
 

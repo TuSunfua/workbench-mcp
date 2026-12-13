@@ -1,5 +1,5 @@
-//! workbench-mcp: a secure, token-efficient remote MCP server that lets Claude
-//! work on code on your own machine, behind Cloudflare Tunnel.
+//! workbench-mcp: a secure, token-efficient remote MCP server that lets AI
+//! agents work on code on your own machine, behind Cloudflare Tunnel.
 
 #[cfg(not(target_os = "linux"))]
 compile_error!(
@@ -16,3 +16,4 @@ pub mod ratelimit;
 pub mod server;
 pub mod tools;
 pub mod util;
+pub mod workspace;

@@ -13,7 +13,7 @@ use workbench_mcp::util;
 #[command(
     name = "workbench-mcp",
     version,
-    about = "Secure remote MCP server for working on code on your own machine"
+    about = "Secure remote MCP server that lets AI agents work on code on your own machine"
 )]
 struct Cli {
     /// Config file (default: ~/.config/workbench-mcp/config.toml)
@@ -27,26 +27,32 @@ struct Cli {
 enum Cmd {
     /// First setup: write the config and set the owner password (+ TOTP).
     Init {
-        /// Public HTTPS URL served by Cloudflare Tunnel, e.g. https://mcp.example.com
+        /// Public HTTPS URL served by Cloudflare Tunnel, e.g. https://workbench.example.com
         #[arg(long)]
         public_url: Option<String>,
-        /// A folder agents may work in. Repeat for more.
+        /// Name of the first workspace.
+        #[arg(long, default_value = "default")]
+        workspace: String,
+        /// A folder agents may work in (a project). Repeat for more.
         #[arg(long)]
-        workspace: Vec<PathBuf>,
+        project: Vec<PathBuf>,
         #[command(flatten)]
         login: LoginArgs,
     },
     /// Run the server (in the foreground; see docs/installation.md to run it as a service).
     Serve,
-    /// Check the config and print the URL, workspaces, commands and limits.
+    /// Check the config and print the connector URL, workspaces, commands and limits.
     Check,
     /// Set a new owner password and a new TOTP secret.
     Passwd {
         #[command(flatten)]
         login: LoginArgs,
     },
-    /// Sign out every connected agent (they must log in again).
-    Logout,
+    /// List connected agents, or sign them out.
+    Connectors {
+        #[command(subcommand)]
+        cmd: ConnectorsCmd,
+    },
     /// Kill switch: refuse every request and stop running commands.
     Lock,
     /// Turn the kill switch off.
@@ -66,6 +72,20 @@ struct LoginArgs {
     /// Read the password from stdin instead of prompting.
     #[arg(long)]
     password_stdin: bool,
+}
+
+#[derive(Subcommand)]
+enum ConnectorsCmd {
+    /// One line per connector: id, name, granted workspaces.
+    List,
+    /// Sign out connectors by id (they must connect again), or all with --all.
+    Revoke {
+        /// Connector ids from `connectors list`.
+        ids: Vec<String>,
+        /// Sign out every connector.
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -100,12 +120,13 @@ fn main() -> Result<()> {
         Cmd::Init {
             public_url,
             workspace,
+            project,
             login,
-        } => init(&config_path, public_url, workspace, &login),
+        } => init(&config_path, public_url, &workspace, project, &login),
         Cmd::Passwd { login } => {
             let cfg = Config::load(&config_path)?;
             set_login(&cfg, &login)?;
-            println!("A running server uses it at the next login. Agents already connected stay signed in; `workbench-mcp logout` signs them out.");
+            println!("A running server uses it at the next login. Agents already connected stay signed in; `workbench-mcp connectors revoke --all` signs them out.");
             Ok(())
         }
         Cmd::Serve => {
@@ -129,23 +150,25 @@ fn main() -> Result<()> {
             let totp = secrets.totp_enabled();
             let app = AppState::new(cfg, secrets, Some(&config_path), false)?;
             println!("config OK: {}", config_path.display());
-            println!("MCP URL for Claude: {}", app.cfg.resource_url());
+            println!("Connector URL: {}", app.cfg.resource_url());
             println!("TOTP: {}", if totp { "on" } else { "off" });
             if app.is_disabled() {
                 println!("LOCKED: every request is refused until `workbench-mcp unlock`");
             }
-            print!("{}", workbench_mcp::tools::server_info(&app));
+            let names: Vec<String> = app
+                .workspaces
+                .all()
+                .iter()
+                .map(|w| w.name.clone())
+                .collect();
+            if let Some(view) = app.workspaces.view(&names) {
+                print!("{}", workbench_mcp::tools::server_info(&app, &view));
+            }
             Ok(())
         }
-        Cmd::Logout => {
+        Cmd::Connectors { cmd } => {
             let cfg = Config::load(&config_path)?;
-            let dd = &cfg.server.data_dir;
-            util::write_private_atomic(&server::revoke_file(dd), b"1")?;
-            let store =
-                workbench_mcp::oauth::store::Store::open(Some(dd.join("state.json")), 1, 1, 1000)?;
-            store.revoke_all();
-            println!("Every agent is signed out and must log in again.");
-            Ok(())
+            connectors_cmd(&cfg.server.data_dir, cmd)
         }
         Cmd::Lock => {
             let cfg = Config::load(&config_path)?;
@@ -164,6 +187,60 @@ fn main() -> Result<()> {
                 std::fs::remove_file(f)?;
             }
             println!("Unlocked.");
+            Ok(())
+        }
+    }
+}
+
+fn connectors_cmd(dd: &std::path::Path, cmd: ConnectorsCmd) -> Result<()> {
+    use workbench_mcp::oauth::store::Store;
+    let store = Store::open(Some(dd.join("state.json")), 1, 1, 1000)?;
+    match cmd {
+        ConnectorsCmd::List => {
+            let list = store.connectors();
+            if list.is_empty() {
+                println!("No connectors.");
+            }
+            for c in list {
+                println!(
+                    "{}  {:<28}  added {} UTC, {} live connection(s), workspaces: {}",
+                    c.client.client_id,
+                    c.client.client_name.as_deref().unwrap_or("(unnamed)"),
+                    workbench_mcp::memory::fmt_time(c.client.created_at),
+                    c.connections,
+                    if c.workspaces.is_empty() {
+                        "none (connect again)".into()
+                    } else {
+                        c.workspaces.join(", ")
+                    }
+                );
+            }
+            Ok(())
+        }
+        ConnectorsCmd::Revoke { ids, all } => {
+            if all == !ids.is_empty() {
+                bail!("give connector ids (see `workbench-mcp connectors list`) or --all");
+            }
+            // The running server applies the REVOKE file at its next request;
+            // also update state.json here for when it is stopped.
+            let lines = if all {
+                "all".to_string()
+            } else {
+                ids.join("\n")
+            };
+            util::write_private_atomic(&server::revoke_file(dd), lines.as_bytes())?;
+            if all {
+                store.revoke_all();
+                println!("Every connector is signed out and must connect again.");
+            } else {
+                for id in &ids {
+                    if store.revoke_client(id) {
+                        println!("Signed out {id}.");
+                    } else {
+                        println!("No connector {id}; see `workbench-mcp connectors list`.");
+                    }
+                }
+            }
             Ok(())
         }
     }
@@ -242,18 +319,19 @@ fn read_password(from_stdin: bool) -> Result<String> {
 fn init(
     config_path: &PathBuf,
     public_url: Option<String>,
-    workspace: Vec<PathBuf>,
+    workspace: &str,
+    projects: Vec<PathBuf>,
     login: &LoginArgs,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if !config_path.exists() {
         let Some(url) = public_url else {
-            bail!("no config yet: pass --public-url https://mcp.your-domain and --workspace /path/to/code");
+            bail!("no config yet: pass --public-url https://workbench.your-domain.com and --project /path/to/code");
         };
-        if workspace.is_empty() {
-            bail!("pass at least one --workspace /path/to/code");
+        if projects.is_empty() {
+            bail!("pass at least one --project /path/to/code");
         }
-        let roots: Vec<PathBuf> = workspace
+        let projects: Vec<PathBuf> = projects
             .iter()
             .map(|w| {
                 std::fs::canonicalize(config::expand(w)).with_context(|| format!("{}", w.display()))
@@ -263,12 +341,13 @@ fn init(
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(config_path, config::starter_config(&url, &dd, &roots))?;
+        let text = config::starter_config(&url, &dd, workspace, &projects);
+        std::fs::write(config_path, text)?;
         std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600))?;
         println!("wrote {}", config_path.display());
-    } else if public_url.is_some() || !workspace.is_empty() {
+    } else if public_url.is_some() || !projects.is_empty() {
         println!(
-            "{} exists; --public-url/--workspace ignored (edit the file instead)",
+            "{} exists; --public-url/--project ignored (edit the file instead)",
             config_path.display()
         );
     }

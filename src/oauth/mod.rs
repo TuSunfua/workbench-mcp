@@ -67,9 +67,6 @@ fn oauth_error(status: StatusCode, error: &str, desc: &str) -> Response {
         .into_response()
 }
 
-/// claude.ai, Claude Desktop, Claude mobile, Claude Duet and Cowork all use this.
-pub const CLAUDE_AI_CALLBACK: &str = "https://claude.ai/api/mcp/auth_callback";
-
 /// `http://localhost|127.0.0.1|[::1]:<port>/<path>` with no query or credentials:
 /// the RFC 8252 redirect used by CLI/IDE agents.
 fn is_loopback(uri: &str) -> bool {
@@ -284,7 +281,7 @@ pub async fn authorize_get(
             .unwrap_or_else(|| store::Store::cimd(&client_id))
     } else {
         let Some(client) = app.store.client(&client_id) else {
-            return error_page("Unknown client. Remove and re-add the connector in Claude.");
+            return error_page("Unknown client. Remove and re-add the connector in your agent.");
         };
         if !redirect_matches(&app, &client.redirect_uris, &redirect_uri) {
             app.audit.log(
@@ -325,24 +322,37 @@ pub async fn authorize_get(
         code_challenge: challenge,
         scope: granted_scope(q.get("scope")),
         created: now_secs(),
+        workspaces: vec![],
     };
     let id = app.store.create_pending(pending.clone());
-    consent(&app, &id, &pending, client.client_name.as_deref(), None)
+    consent(
+        &app,
+        &id,
+        &pending,
+        client.client_name.as_deref(),
+        None,
+        &[],
+    )
 }
 
-fn consent(app: &App, id: &str, p: &Pending, name: Option<&str>, err: Option<&str>) -> Response {
+/// The approval page. With several workspaces the owner ticks the ones this
+/// connector may use (`checked` keeps the ticks after a failed attempt).
+fn consent(
+    app: &App,
+    id: &str,
+    p: &Pending,
+    name: Option<&str>,
+    err: Option<&str>,
+    checked: &[String],
+) -> Response {
     let loopback = is_loopback(&p.redirect_uri);
-    let host = if p.redirect_uri == CLAUDE_AI_CALLBACK {
-        "claude.ai (Claude web, Desktop, mobile, Claude Duet)".to_string()
-    } else {
-        url::Url::parse(&p.redirect_uri)
-            .ok()
-            .map(|u| match u.port() {
-                Some(port) => format!("{}:{port}", u.host_str().unwrap_or("")),
-                None => u.host_str().unwrap_or("").to_string(),
-            })
-            .unwrap_or_default()
-    };
+    let host = url::Url::parse(&p.redirect_uri)
+        .ok()
+        .map(|u| match u.port() {
+            Some(port) => format!("{}:{port}", u.host_str().unwrap_or("")),
+            None => u.host_str().unwrap_or("").to_string(),
+        })
+        .unwrap_or_default();
     // The client's name and id are self-asserted; the redirect host is what counts.
     let app_label = match name {
         Some(n) => format!("{n} (name given by the app itself)"),
@@ -353,23 +363,42 @@ fn consent(app: &App, id: &str, p: &Pending, name: Option<&str>, err: Option<&st
     let _ = write!(
         body,
         "<p><b>{}</b> wants access to this machine.</p>\
-         <ul><li>After approval you will be sent to: <b>{}</b></li>\
-         <li>Access: {} mode, workspaces: {}</li></ul>",
+         <ul><li>After approval you will be sent to: <b>{}</b></li></ul>",
         html_escape(&app_label),
         html_escape(&host),
-        match app.cfg.server.mode {
-            crate::config::Mode::ReadOnly => "read-only",
-            crate::config::Mode::ReadWrite => "read-write",
-        },
-        html_escape(
-            &app.guard
-                .roots()
-                .iter()
-                .map(|(n, _)| n.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
     );
+    let all = app.workspaces.all();
+    let describe = |w: &crate::workspace::Workspace| {
+        let projects: Vec<&str> = w.projects.iter().map(|(n, _)| n.as_str()).collect();
+        format!(
+            "<b>{}</b> ({}): {}",
+            html_escape(&w.name),
+            match w.mode {
+                crate::config::Mode::ReadOnly => "read-only",
+                crate::config::Mode::ReadWrite => "read-write",
+            },
+            html_escape(&projects.join(", "))
+        )
+    };
+    let mut boxes = String::new();
+    if let [w] = all {
+        let _ = write!(body, "<p>Workspace: {}</p>", describe(w));
+    } else {
+        body.push_str("<p>Workspaces this app may use (it sees nothing of the others):</p>");
+        for w in all {
+            let _ = write!(
+                boxes,
+                "<label><input type=checkbox name='ws_{}'{}> {}</label>",
+                html_escape(&w.name),
+                if checked.contains(&w.name) {
+                    " checked"
+                } else {
+                    ""
+                },
+                describe(w)
+            );
+        }
+    }
     if loopback {
         body.push_str("<p class=err>This is a local app (CLI/IDE agent). Only approve if you just started the connection yourself on that computer: any program there can listen on a localhost port.</p>");
     }
@@ -383,11 +412,12 @@ fn consent(app: &App, id: &str, p: &Pending, name: Option<&str>, err: Option<&st
     };
     let _ = write!(body,
         "<form method=post action=/authorize>\
-         <input type=hidden name=pending value='{}'>\
+         <input type=hidden name=pending value='{}'>{}\
          <label>Owner password<input type=password name=password autocomplete=current-password required autofocus></label>{}\
          <div class=row><button name=action value=approve>Approve</button>\
          <button name=action value=deny formnovalidate class=sec>Deny</button></div></form>",
         html_escape(id),
+        boxes,
         totp
     );
     (
@@ -403,7 +433,7 @@ pub async fn authorize_post(
 ) -> Response {
     let id = f.get("pending").cloned().unwrap_or_default();
     let Some(p) = app.store.pending(&id) else {
-        return error_page("This request expired. Start the connection again from Claude.");
+        return error_page("This request expired. Start the connection again from your agent.");
     };
     let st = p.state.clone().unwrap_or_default();
     if f.get("action").map(String::as_str) != Some("approve") {
@@ -425,6 +455,25 @@ pub async fn authorize_post(
                 .then(|| store::Store::cimd(&p.client_id))
         })
         .and_then(|c| c.client_name);
+    let all = app.workspaces.all();
+    let grant: Vec<String> = match all {
+        [w] => vec![w.name.clone()],
+        _ => all
+            .iter()
+            .filter(|w| f.contains_key(&format!("ws_{}", w.name)))
+            .map(|w| w.name.clone())
+            .collect(),
+    };
+    if grant.is_empty() {
+        return consent(
+            &app,
+            &id,
+            &p,
+            name.as_deref(),
+            Some("Pick at least one workspace."),
+            &grant,
+        );
+    }
     if app.login_failures.exhausted() {
         return consent(
             &app,
@@ -435,6 +484,7 @@ pub async fn authorize_post(
                 "Too many failed attempts. Try again in {} s (or restart the server).",
                 app.login_failures.seconds_left()
             )),
+            &grant,
         );
     }
     let password = f.get("password").cloned().unwrap_or_default();
@@ -459,11 +509,13 @@ pub async fn authorize_post(
             &p,
             name.as_deref(),
             Some("Wrong password or code."),
+            &grant,
         );
     }
-    let Some(p) = app.store.take_pending(&id) else {
-        return error_page("This request expired. Start the connection again from Claude.");
+    let Some(mut p) = app.store.take_pending(&id) else {
+        return error_page("This request expired. Start the connection again from your agent.");
     };
+    p.workspaces = grant;
     if p.client_id.starts_with("https://") {
         if let Err(e) = app.store.approve_cimd(&p.client_id, &p.redirect_uri) {
             return error_page(e);
@@ -472,7 +524,7 @@ pub async fn authorize_post(
     let code = app.store.issue_code(&p);
     app.audit.log(
         "consent_approved",
-        json!({ "client_id": p.client_id, "client_name": name }),
+        json!({ "client_id": p.client_id, "client_name": name, "workspaces": p.workspaces }),
     );
     let iss = app.cfg.public_origin();
     let mut pairs = vec![("code", code.as_str()), ("iss", iss.as_str())];
@@ -579,6 +631,7 @@ fn page(title: &str, body: &str) -> String {
          <title>{t}</title><style>\
          body{{font:16px system-ui,sans-serif;max-width:460px;margin:40px auto;padding:0 16px;color:#222}}\
          h1{{font-size:20px}}label{{display:block;margin:12px 0}}input{{display:block;width:100%;padding:8px;margin-top:4px;box-sizing:border-box}}\
+         input[type=checkbox]{{display:inline;width:auto;margin:0 6px 0 0}}\
          .row{{display:flex;gap:8px;margin-top:16px}}button{{padding:10px 16px;border:0;border-radius:6px;background:#1a56db;color:#fff;font-size:15px}}\
          button.sec{{background:#999}}.err{{color:#b00020}}\
          @media(prefers-color-scheme:dark){{body{{background:#111;color:#eee}}input{{background:#222;color:#eee;border:1px solid #444}}}}\

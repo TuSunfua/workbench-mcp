@@ -1,4 +1,4 @@
-//! File tools: list_dir, read_file, find_files, edit_file, write_file.
+//! File tools: list_dir, read_file, find_files, file_info, edit_file, write_file.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Seek};
@@ -7,9 +7,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use super::ToolCtx;
 use super::{ToolError, ToolResult};
-use crate::policy::path::{Intent, PathGuard};
-use crate::server::AppState;
+use crate::policy::path::{Intent, PathError, PathGuard};
 use crate::util::{clip_line, human_size};
 
 const MAX_LINE_CHARS: usize = 2000;
@@ -33,7 +33,7 @@ pub struct ListArgs {
 /// list_dir stops counting entries beyond the listing after this many.
 const MAX_COUNTED: usize = 100_000;
 
-pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
+pub fn list_dir(app: &ToolCtx, a: ListArgs) -> ToolResult {
     let scope = super::Scope::new(app, &a.path)?;
     if scope.single().is_some_and(|p| !p.is_dir()) {
         return Err(ToolError::msg("not a directory"));
@@ -56,10 +56,10 @@ pub fn list_dir(app: &AppState, a: ListArgs) -> ToolResult {
     for entry in walker.flatten() {
         let p = entry.path();
         if entry.depth() == 0 {
-            let _ = writeln!(out, "{}/", app.guard.display_abs(p));
+            let _ = writeln!(out, "{}/", app.view.guard.display_abs(p));
             continue;
         }
-        if !app.guard.allowed_abs(p) {
+        if !app.view.guard.allowed_abs(p) {
             continue;
         }
         total += 1;
@@ -109,8 +109,8 @@ fn d_true() -> bool {
     true
 }
 
-pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
-    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+pub fn read_file(app: &ToolCtx, a: ReadArgs) -> ToolResult {
+    let r = app.view.guard.resolve(&a.path, Intent::Existing)?;
     // O_NONBLOCK so a FIFO cannot hang the call at open(); regular files
     // ignore the flag. The type check then runs on the opened file itself.
     let mut f = std::fs::OpenOptions::new()
@@ -202,14 +202,14 @@ pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
     if last_shown == 0 {
         return Ok(format!(
             "{} has {} lines; offset {} is past the end",
-            r.display(&app.guard),
+            r.display(&app.view.guard),
             total,
             offset
         ));
     }
     let mut out = format!(
         "{} lines {}-{} of {}{}\n",
-        r.display(&app.guard),
+        r.display(&app.view.guard),
         offset,
         last_shown,
         total,
@@ -233,7 +233,7 @@ pub struct FindArgs {
     hidden: bool,
 }
 
-pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
+pub fn find_files(app: &ToolCtx, a: FindArgs) -> ToolResult {
     let scope = super::Scope::new(app, &a.path)?;
     let glob = super::glob_matcher(&a.glob)?;
     let max = a.max_results.unwrap_or(200).clamp(1, 5000);
@@ -255,7 +255,7 @@ pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
         if rel.as_os_str().is_empty() || !glob.is_match(rel) {
             continue;
         }
-        if !app.guard.allowed_abs(p) {
+        if !app.view.guard.allowed_abs(p) {
             continue;
         }
         if n >= max {
@@ -263,7 +263,7 @@ pub fn find_files(app: &AppState, a: FindArgs) -> ToolResult {
             break;
         }
         n += 1;
-        out.push_str(&app.guard.display_abs(p));
+        out.push_str(&app.view.guard.display_abs(p));
         if entry.file_type().is_some_and(|t| t.is_dir()) {
             out.push('/');
         }
@@ -298,12 +298,12 @@ pub struct EditArgs {
     replace_all: bool,
     #[serde(default)]
     edits: Vec<Edit>,
-    /// sha256 prefix from read_file/hash_files: refuse if the file changed.
+    /// sha256 prefix from read_file/file_info: refuse if the file changed.
     #[serde(default)]
     expect_sha256: Option<String>,
 }
 
-pub fn edit_file(app: &AppState, mut a: EditArgs) -> ToolResult {
+pub fn edit_file(app: &ToolCtx, mut a: EditArgs) -> ToolResult {
     match (a.old_string.take(), a.new_string.take()) {
         (Some(old_string), Some(new_string)) => a.edits.insert(
             0,
@@ -319,7 +319,8 @@ pub fn edit_file(app: &AppState, mut a: EditArgs) -> ToolResult {
     if a.edits.is_empty() {
         return Err(ToolError::msg("give old_string/new_string or edits"));
     }
-    let r = app.guard.resolve(&a.path, Intent::Existing)?;
+    let r = app.view.guard.resolve(&a.path, Intent::Existing)?;
+    app.view.guard.check_write(r.root)?;
     let meta = std::fs::metadata(&r.abs).map_err(ToolError::io)?;
     if !meta.is_file() {
         return Err(ToolError::msg("not a regular file"));
@@ -386,7 +387,7 @@ pub fn edit_file(app: &AppState, mut a: EditArgs) -> ToolResult {
     let after = text.lines().count();
     Ok(format!(
         "edited {}: {} replacement(s), lines {} -> {} sha256={}",
-        r.display(&app.guard),
+        r.display(&app.view.guard),
         replaced,
         before,
         after,
@@ -402,11 +403,12 @@ pub struct WriteArgs {
     overwrite: bool,
 }
 
-pub fn write_file(app: &AppState, a: WriteArgs) -> ToolResult {
+pub fn write_file(app: &ToolCtx, a: WriteArgs) -> ToolResult {
     if a.content.len() > app.cfg.limits.max_write_bytes {
         return Err(ToolError::msg("content exceeds max_write_bytes"));
     }
-    let r = app.guard.resolve(&a.path, Intent::Create)?;
+    let r = app.view.guard.resolve(&a.path, Intent::Create)?;
+    app.view.guard.check_write(r.root)?;
     let existing = std::fs::symlink_metadata(&r.abs).ok();
     if let Some(m) = &existing {
         if !m.is_file() {
@@ -423,10 +425,11 @@ pub fn write_file(app: &AppState, a: WriteArgs) -> ToolResult {
         // Re-check after creating directories (a racing symlink would show up here).
         let canon = std::fs::canonicalize(parent).map_err(ToolError::io)?;
         if !app
+            .view
             .guard
             .allowed_abs(&canon.join(r.abs.file_name().unwrap_or_default()))
         {
-            return Err(ToolError::msg("path is outside the workspace roots"));
+            return Err(ToolError::msg("path is outside your projects"));
         }
     }
     write_atomic(&r.abs, a.content.as_bytes(), existing.as_ref())?;
@@ -437,7 +440,7 @@ pub fn write_file(app: &AppState, a: WriteArgs) -> ToolResult {
         } else {
             "created"
         },
-        r.display(&app.guard),
+        r.display(&app.view.guard),
         a.content.lines().count(),
         human_size(a.content.len() as u64)
     ))
@@ -482,7 +485,7 @@ pub(crate) fn make_parent(guard: &PathGuard, abs: &Path) -> Result<(), ToolError
         std::fs::create_dir_all(parent).map_err(ToolError::io)?;
         let canon = std::fs::canonicalize(parent).map_err(ToolError::io)?;
         if !guard.allowed_abs(&canon.join(abs.file_name().unwrap_or_default())) {
-            return Err(ToolError::msg("path is outside the workspace roots"));
+            return Err(ToolError::msg("path is outside your projects"));
         }
     }
     Ok(())
@@ -555,4 +558,55 @@ pub fn read_text_for_search(guard: &PathGuard, p: &Path, max: u64) -> Option<Str
         return None;
     }
     Some(String::from_utf8_lossy(&data).into_owned())
+}
+
+#[derive(Deserialize)]
+pub struct FileInfoArgs {
+    paths: Vec<String>,
+}
+
+pub fn file_info(app: &ToolCtx, a: FileInfoArgs) -> ToolResult {
+    if a.paths.len() > 500 {
+        return Err(ToolError::msg("at most 500 paths"));
+    }
+    let mtime = |m: &std::fs::Metadata| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or_else(|| "?".into(), |d| crate::memory::fmt_time(d.as_secs()))
+    };
+    let mut out = String::new();
+    for p in &a.paths {
+        let line = match app.view.guard.resolve(p, Intent::Existing) {
+            Ok(r) => {
+                let shown = r.display(&app.view.guard);
+                match std::fs::metadata(&r.abs) {
+                    Ok(m) if m.is_dir() => format!("dir          {:>8} {} {shown}/", "", mtime(&m)),
+                    Ok(m) if m.is_file() && m.len() <= app.cfg.limits.max_file_bytes => {
+                        match std::fs::read(&r.abs) {
+                            Ok(d) => format!(
+                                "{} {:>8} {} {shown}",
+                                super::patch::sha12(&d),
+                                human_size(m.len()),
+                                mtime(&m)
+                            ),
+                            Err(e) => format!("error        {shown}: {e}"),
+                        }
+                    }
+                    Ok(m) if m.is_file() => format!(
+                        "too-large    {:>8} {} {shown}",
+                        human_size(m.len()),
+                        mtime(&m)
+                    ),
+                    Ok(_) => format!("special      {shown}"),
+                    Err(_) => format!("missing      {p}"),
+                }
+            }
+            Err(PathError::NotFound) => format!("missing      {p}"),
+            Err(e) => format!("denied       {p}: {e}"),
+        };
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Ok(out)
 }

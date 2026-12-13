@@ -1,4 +1,4 @@
-//! `apply_patch` (atomic multi-file unified diff) and `hash_files`.
+//! `apply_patch`: atomic multi-file unified diff.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -7,10 +7,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::fs::{create_new, make_parent, rename_noreplace, write_atomic};
+use super::ToolCtx;
 use super::{ToolError, ToolResult};
 use crate::policy::path::Intent;
-use crate::server::AppState;
-use crate::util::human_size;
 
 /// 12 hex digits of SHA-256: enough to spot a changed file.
 pub fn sha12(data: &[u8]) -> String {
@@ -425,7 +424,7 @@ fn strip_ab(p: &str, other: Option<&str>) -> String {
     }
 }
 
-pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
+pub fn apply_patch(app: &ToolCtx, a: PatchArgs) -> ToolResult {
     let files = parse(&a.patch).map_err(ToolError::msg)?;
     if files.len() > 500 {
         return Err(ToolError::msg("patch touches more than 500 files"));
@@ -480,7 +479,8 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
             .or_else(|| a.expect_sha256.get(&input));
         match op {
             Op::Create => {
-                let r = app.guard.resolve(&input, Intent::Create)?;
+                let r = app.view.guard.resolve(&input, Intent::Create)?;
+                app.view.guard.check_write(r.root)?;
                 if std::fs::symlink_metadata(&r.abs).is_ok() {
                     return Err(ToolError::msg(format!(
                         "{rel}: already exists (patch says new file)"
@@ -491,7 +491,7 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
                     return Err(ToolError::msg(format!("{rel}: exceeds max_write_bytes")));
                 }
                 plan.push(Planned {
-                    display: r.display(&app.guard),
+                    display: r.display(&app.view.guard),
                     abs: r.abs,
                     op,
                     new: text.into_bytes(),
@@ -501,7 +501,8 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
                 });
             }
             Op::Modify | Op::Delete => {
-                let r = app.guard.resolve(&input, Intent::Existing)?;
+                let r = app.view.guard.resolve(&input, Intent::Existing)?;
+                app.view.guard.check_write(r.root)?;
                 let meta = std::fs::symlink_metadata(&r.abs).map_err(ToolError::io)?;
                 if !meta.is_file() {
                     return Err(ToolError::msg(format!("{rel}: not a regular file")));
@@ -543,7 +544,7 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
                     (t.into_bytes(), ad, rm)
                 };
                 plan.push(Planned {
-                    display: r.display(&app.guard),
+                    display: r.display(&app.view.guard),
                     abs: r.abs,
                     op,
                     new,
@@ -594,7 +595,7 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
     for p in &plan {
         let res = match &p.op {
             Op::Modify => write_atomic(&p.abs, &p.new, p.old.as_ref().map(|o| &o.1)),
-            Op::Create => create_new(&app.guard, &p.abs, &p.new, None),
+            Op::Create => create_new(&app.view.guard, &p.abs, &p.new, None),
             Op::Delete => std::fs::remove_file(&p.abs).map_err(ToolError::io),
             Op::Rename { from, changed, .. } => rename(app, p, from, *changed),
         };
@@ -631,12 +632,12 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
 }
 
 /// Remove the now-empty parent directories of `abs`, never a root itself.
-fn prune_empty_dirs(app: &AppState, abs: &Path) {
-    let roots = app.guard.roots();
+fn prune_empty_dirs(app: &ToolCtx, abs: &Path) {
+    let roots = app.view.guard.roots();
     let mut dir = abs.parent();
     while let Some(d) = dir {
         if roots.iter().any(|(_, r)| r == d)
-            || !app.guard.allowed_abs(d)
+            || !app.view.guard.allowed_abs(d)
             || std::fs::remove_dir(d).is_err()
         {
             break;
@@ -648,14 +649,16 @@ fn prune_empty_dirs(app: &AppState, abs: &Path) {
 /// Plan one `rename from`/`rename to` entry: both paths pass the guard, the
 /// source is a regular file, the target does not exist yet.
 fn plan_rename(
-    app: &AppState,
+    app: &ToolCtx,
     a: &PatchArgs,
     f: &FilePatch,
     (from, from_in): (&str, &str),
     (to, to_in): (&str, &str),
 ) -> Result<Planned, ToolError> {
-    let src = app.guard.resolve_entry(from_in, Intent::Existing)?;
-    let dst = app.guard.resolve_entry(to_in, Intent::Create)?;
+    let src = app.view.guard.resolve_entry(from_in, Intent::Existing)?;
+    let dst = app.view.guard.resolve_entry(to_in, Intent::Create)?;
+    app.view.guard.check_write(src.root)?;
+    app.view.guard.check_write(dst.root)?;
     if src.abs == dst.abs {
         return Err(ToolError::msg(format!("{from}: renamed to itself")));
     }
@@ -702,10 +705,10 @@ fn plan_rename(
         (vec![], Some((vec![], meta)), 0, 0)
     };
     Ok(Planned {
-        display: dst.display(&app.guard),
+        display: dst.display(&app.view.guard),
         abs: dst.abs,
         op: Op::Rename {
-            from_display: src.display(&app.guard),
+            from_display: src.display(&app.view.guard),
             from: src.abs,
             changed,
         },
@@ -717,12 +720,12 @@ fn plan_rename(
 }
 
 /// Move `from` to `p.abs` without replacing anything; one rename(2) when the content is unchanged.
-fn rename(app: &AppState, p: &Planned, from: &Path, changed: bool) -> Result<(), ToolError> {
+fn rename(app: &ToolCtx, p: &Planned, from: &Path, changed: bool) -> Result<(), ToolError> {
     let meta = p.old.as_ref().map(|o| &o.1);
     if changed {
-        create_new(&app.guard, &p.abs, &p.new, meta)?;
+        create_new(&app.view.guard, &p.abs, &p.new, meta)?;
     } else {
-        make_parent(&app.guard, &p.abs)?;
+        make_parent(&app.view.guard, &p.abs)?;
         match rename_noreplace(from, &p.abs) {
             Ok(()) => return Ok(()),
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
@@ -736,7 +739,7 @@ fn rename(app: &AppState, p: &Planned, from: &Path, changed: bool) -> Result<(),
             return Err(ToolError::msg("too large to move across filesystems"));
         }
         let data = std::fs::read(from).map_err(ToolError::io)?;
-        create_new(&app.guard, &p.abs, &data, meta)?;
+        create_new(&app.view.guard, &p.abs, &data, meta)?;
     }
     if let Err(e) = std::fs::remove_file(from) {
         let _ = std::fs::remove_file(&p.abs);
@@ -761,42 +764,6 @@ fn undo_rename(p: &Planned, from: &Path, changed: bool) -> Result<(), ToolError>
         }
     }
     std::fs::remove_file(&p.abs).map_err(ToolError::io)
-}
-
-#[derive(Deserialize)]
-pub struct HashArgs {
-    paths: Vec<String>,
-}
-
-pub fn hash_files(app: &AppState, a: HashArgs) -> ToolResult {
-    if a.paths.len() > 500 {
-        return Err(ToolError::msg("at most 500 paths"));
-    }
-    let mut out = String::new();
-    for p in &a.paths {
-        let line = match app.guard.resolve(p, Intent::Existing) {
-            Ok(r) => match std::fs::metadata(&r.abs) {
-                Ok(m) if m.is_file() && m.len() <= app.cfg.limits.max_file_bytes => {
-                    match std::fs::read(&r.abs) {
-                        Ok(d) => format!(
-                            "{} {:>8} {}",
-                            sha12(&d),
-                            human_size(m.len()),
-                            r.display(&app.guard)
-                        ),
-                        Err(e) => format!("error        {p}: {e}"),
-                    }
-                }
-                Ok(m) if m.is_file() => format!("too-large    {p} ({})", human_size(m.len())),
-                Ok(_) => format!("not-a-file   {p}"),
-                Err(_) => format!("missing      {p}"),
-            },
-            Err(e) => format!("denied       {p}: {e}"),
-        };
-        out.push_str(&line);
-        out.push('\n');
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

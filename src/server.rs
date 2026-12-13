@@ -16,18 +16,16 @@ use crate::audit::Audit;
 use crate::config::Config;
 use crate::oauth::secrets::Secrets;
 use crate::oauth::store::Store;
-use crate::policy::command::CommandPolicy;
-use crate::policy::path::PathGuard;
 use crate::ratelimit::Window;
 use crate::tools::exec::Jobs;
+use crate::workspace::Workspaces;
 
 /// How long a request waits for a free slot before it gets 503.
 const REQUEST_QUEUE_WAIT: Duration = Duration::from_secs(10);
 
 pub struct AppState {
     pub cfg: Arc<Config>,
-    pub guard: PathGuard,
-    pub policy: CommandPolicy,
+    pub workspaces: Workspaces,
     pub store: Store,
     /// Owner login, reloaded when `workbench-mcp passwd` rewrites auth.toml.
     secrets: std::sync::Mutex<(Arc<Secrets>, Option<std::time::SystemTime>)>,
@@ -109,19 +107,18 @@ impl AppState {
     ) -> anyhow::Result<App> {
         cfg.limits.resolve(crate::config::Machine::detect());
         let dd = cfg.server.data_dir.clone();
-        let guard = PathGuard::new(&cfg, config_path)?;
-        for (name, root) in guard.roots() {
+        let workspaces = Workspaces::new(&cfg, config_path)?;
+        for (name, root) in workspaces.all().iter().flat_map(|w| &w.projects) {
             if dd.starts_with(root) || std::fs::canonicalize(&dd).is_ok_and(|d| d.starts_with(root))
             {
-                tracing::warn!("data_dir is inside workspace '{name}'; it is still blocked from tools, but keep it outside");
+                tracing::warn!("data_dir is inside project '{name}'; it is still blocked from tools, but keep it outside");
             }
             if *root == crate::config::home_dir() {
                 tracing::warn!(
-                    "workspace '{name}' is your whole home directory; consider a narrower root"
+                    "project '{name}' is your whole home directory; consider a narrower one"
                 );
             }
         }
-        let policy = CommandPolicy::new(&cfg.commands)?;
         let o = &cfg.oauth;
         let store = Store::open(
             persist.then(|| dd.join("state.json")),
@@ -141,14 +138,13 @@ impl AppState {
         allowed_hosts.push(format!("127.0.0.1:{port}"));
         allowed_hosts.push(format!("localhost:{port}"));
         allowed_hosts.push(format!("[::1]:{port}"));
-        let mut allowed_origins = vec![cfg.public_origin(), "https://claude.ai".into()];
+        let mut allowed_origins = vec![cfg.public_origin()];
         allowed_origins.extend(cfg.server.allowed_origins.iter().cloned());
         let auth_path = persist.then(|| auth_file(&dd));
         let auth_mtime = auth_path.as_deref().and_then(mtime);
         let lim = &cfg.limits;
         Ok(Arc::new(AppState {
-            guard,
-            policy,
+            workspaces,
             store,
             secrets: std::sync::Mutex::new((Arc::new(secrets), auth_mtime)),
             auth_path,
@@ -260,10 +256,7 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
             .into_response();
     }
     if app.revoke_file.exists() {
-        app.store.revoke_all();
-        let _ = std::fs::remove_file(&app.revoke_file);
-        app.audit.log("revoke_all", json!({}));
-        tracing::warn!("all tokens revoked");
+        apply_revocations(&app);
     }
     // A short burst queues for a moment; only a sustained flood gets 503.
     let Ok(Ok(_permit)) = tokio::time::timeout(REQUEST_QUEUE_WAIT, app.req_sem.acquire()).await
@@ -298,18 +291,46 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
     resp
 }
 
+/// `workbench-mcp connectors revoke` writes client ids (or `all`), one per
+/// line, to the REVOKE file; the running server applies and removes it.
+fn apply_revocations(app: &AppState) {
+    let text = std::fs::read_to_string(&app.revoke_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&app.revoke_file);
+    let ids: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if ids.is_empty() || ids.contains(&"all") || ids.contains(&"1") {
+        app.store.revoke_all();
+        app.audit.log("revoke_all", json!({}));
+        tracing::warn!("all connectors signed out");
+        return;
+    }
+    for id in ids {
+        if app.store.revoke_client(id) {
+            app.audit.log("revoke", json!({"client_id": id}));
+            tracing::warn!("connector {id} signed out");
+        }
+    }
+}
+
 pub async fn serve(app: App) -> anyhow::Result<()> {
     let addr = app.cfg.server.bind;
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let ws: Vec<String> = app
+        .workspaces
+        .all()
+        .iter()
+        .map(|w| format!("{} ({:?})", w.name, w.mode))
+        .collect();
     tracing::info!(
-        "workbench-mcp listening on http://{addr} (public: {}/mcp, mode: {:?})",
-        app.cfg.public_origin(),
-        app.cfg.server.mode
+        "workbench-mcp listening on http://{addr} (connector URL: {}, workspaces: {})",
+        app.cfg.resource_url(),
+        ws.join(", ")
     );
-    app.audit.log(
-        "start",
-        json!({"bind": addr.to_string(), "mode": app.cfg.server.mode}),
-    );
+    app.audit
+        .log("start", json!({"bind": addr.to_string(), "workspaces": ws}));
     // On SIGTERM/Ctrl-C: kill every running command (its whole process
     // group), stop accepting, and give open requests 10 s to finish.
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();

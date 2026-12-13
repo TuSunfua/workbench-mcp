@@ -10,6 +10,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
+use super::ToolCtx;
 use super::{ToolError, ToolResult};
 use crate::policy::path::Intent;
 use crate::server::App;
@@ -40,6 +41,8 @@ struct End {
 /// afterwards for `read_output`.
 pub struct Job {
     id: u64,
+    /// Token family of the connection that started it.
+    owner: String,
     title: String,
     started: Instant,
     cap: usize,
@@ -115,11 +118,12 @@ impl Jobs {
         }
     }
 
-    fn add(&self, title: String, cap: usize) -> Arc<Job> {
+    fn add(&self, title: String, cap: usize, owner: &str) -> Arc<Job> {
         let mut g = lock(&self.inner);
         g.0 += 1;
         let job = Arc::new(Job {
             id: g.0,
+            owner: owner.to_string(),
             title,
             started: Instant::now(),
             cap,
@@ -133,8 +137,13 @@ impl Jobs {
         job
     }
 
-    fn get(&self, id: u64) -> Option<Arc<Job>> {
-        lock(&self.inner).1.iter().find(|j| j.id == id).cloned()
+    /// A job, only for the connection (token family) that started it.
+    fn get(&self, id: u64, owner: &str) -> Option<Arc<Job>> {
+        lock(&self.inner)
+            .1
+            .iter()
+            .find(|j| j.id == id && j.owner == owner)
+            .cloned()
     }
 
     /// Drop the oldest finished jobs while over the count or byte cap (the
@@ -263,27 +272,28 @@ async fn pump<R: AsyncRead + Unpin>(mut r: R, job: Arc<Job>, stderr: bool) {
 }
 
 /// How long one call may wait for a command, as asked, within the limit.
-fn wait_for(app: &App, asked: Option<u64>) -> Duration {
+fn wait_for(app: &ToolCtx, asked: Option<u64>) -> Duration {
     let max = app.cfg.limits.command_wait_secs;
     Duration::from_secs(asked.unwrap_or(max).min(max))
 }
 
-pub async fn run_command(app: &App, a: RunArgs) -> ToolResult {
+pub async fn run_command(app: &ToolCtx, a: RunArgs) -> ToolResult {
     let refuse = |e: String| ToolError::msg(format!("{e}. {ASK_OWNER}"));
-    let mode = app.cfg.server.mode;
-    let rule = app
-        .policy
-        .check(mode, &a.program, &a.args)
-        .map_err(refuse)?
-        .clone();
     let cwd = app
+        .view
         .guard
         .resolve(a.cwd.as_deref().unwrap_or("."), Intent::Existing)?;
     if !cwd.abs.is_dir() {
         return Err(ToolError::msg("cwd is not a directory"));
     }
+    let ws = app.view.workspace(cwd.root);
+    let rule = ws
+        .policy
+        .check(ws.mode, &a.program, &a.args)
+        .map_err(|e| refuse(format!("workspace '{}': {e}", ws.name)))?
+        .clone();
     for arg in &a.args {
-        if let Err(e) = app.guard.check_arg_path(&cwd.abs, arg) {
+        if let Err(e) = app.view.guard.check_arg_path(&cwd, arg) {
             return Err(refuse(format!("argument '{arg}': {e}")));
         }
     }
@@ -350,13 +360,13 @@ pub async fn run_command(app: &App, a: RunArgs) -> ToolResult {
     let mut child = cmd
         .spawn()
         .map_err(|e| ToolError::msg(format!("spawn failed: {e}")))?;
-    let group = GroupGuard::new(child.id(), Arc::clone(app));
+    let group = GroupGuard::new(child.id(), Arc::clone(&app.app));
     let title = format!("$ {} {}", a.program, shell_quote(&a.args));
-    let job = app.jobs.add(title, lim.capture_bytes);
+    let job = app.jobs.add(title, lim.capture_bytes, &app.family);
     let out = tokio::spawn(pump(child.stdout.take().unwrap(), Arc::clone(&job), false));
     let err = tokio::spawn(pump(child.stderr.take().unwrap(), Arc::clone(&job), true));
     tokio::spawn(drive(
-        Arc::clone(app),
+        Arc::clone(&app.app),
         child,
         group,
         permit,
@@ -423,7 +433,7 @@ async fn drive(
 
 /// A job as the agent sees it: the result once it ended (an error result if
 /// it failed), else what it printed so far and how to follow up.
-fn render(app: &App, job: &Job) -> ToolResult {
+fn render(app: &ToolCtx, job: &Job) -> ToolResult {
     let lim = &app.cfg.limits;
     let (stdout, stderr, capped) = job.texts();
     let end = job.end.get();
@@ -554,10 +564,10 @@ pub struct ReadOutputArgs {
 
 /// Follow up on a command: wait for it (or stop it), then show its result,
 /// or with `offset` one page of a stream.
-pub async fn read_output(app: &App, a: ReadOutputArgs) -> ToolResult {
+pub async fn read_output(app: &ToolCtx, a: ReadOutputArgs) -> ToolResult {
     let job = app
         .jobs
-        .get(a.id)
+        .get(a.id, &app.family)
         .ok_or_else(|| ToolError::msg("unknown output id (only recent outputs are kept)"))?;
     if a.stop && job.running() {
         job.stop.notify_one();
@@ -594,7 +604,7 @@ mod tests {
     use super::*;
 
     fn done(jobs: &Jobs, text: &str) -> u64 {
-        let j = jobs.add("t".into(), 1 << 20);
+        let j = jobs.add("t".into(), 1 << 20, "o");
         lock(&j.out).buf.extend_from_slice(text.as_bytes());
         j.finish(End {
             status: "exit 0".into(),
@@ -610,14 +620,18 @@ mod tests {
         let st = Jobs::new(10, 1000);
         let a = done(&st, &"x".repeat(600));
         let b = done(&st, &"y".repeat(600));
-        assert!(st.get(a).is_none(), "oldest dropped");
-        assert!(st.get(b).is_some());
+        assert!(st.get(a, "o").is_none(), "oldest dropped");
+        assert!(st.get(b, "o").is_some());
+        assert!(
+            st.get(b, "other").is_none(),
+            "other connections cannot see it"
+        );
         // A running job is never dropped; the newest finished one is kept.
-        let r = st.add("run".into(), 1 << 20);
+        let r = st.add("run".into(), 1 << 20, "o");
         lock(&r.out).buf.extend_from_slice(&[b'r'; 5000]);
         let c = done(&st, &"z".repeat(5000));
-        assert!(st.get(b).is_none());
-        assert!(st.get(r.id).is_some() && st.get(c).is_some());
+        assert!(st.get(b, "o").is_none());
+        assert!(st.get(r.id, "o").is_some() && st.get(c, "o").is_some());
     }
 
     #[test]

@@ -1,26 +1,47 @@
 # workbench-mcp — full example. Copy to ~/.config/workbench-mcp/config.toml
-# (or run `workbench-mcp init --public-url ... --workspace ...` to generate one).
+# (or run `workbench-mcp init --public-url ... --project ...` to generate one).
 # Nothing secret goes in this file; the password hash and TOTP secret live in
 # <data_dir>/auth.toml (mode 600), created by `workbench-mcp init`.
 
 [server]
 bind = "127.0.0.1:8787"                 # loopback only; cloudflared connects locally
-public_url = "https://mcp.example.com"  # the hostname your Cloudflare Tunnel serves
+public_url = "https://workbench.example.com"  # the hostname your Cloudflare Tunnel serves;
+                                              # agents connect to <public_url>/mcp
 data_dir = "~/.local/share/workbench-mcp"
-mode = "read_only"                      # or "read_write"
+mode = "read_only"                      # default for workspaces that set no mode
 # allow_non_loopback = false            # only for Docker setups that need it
-# allowed_origins = []
+# allowed_origins = ["https://claude.ai"]  # browser origins besides public_url (default shown)
 
-# Every file operation is confined to these roots, all treated alike:
-# "@name/path" picks one; a relative path goes to the root that has it (with
-# one root, to that root).
+# ---- Workspaces ----------------------------------------------------------
+# A workspace is a set of projects (folders) with a mode and a command
+# allowlist. When you approve a connector you tick the workspaces it may use;
+# it never sees the others. Agents address files as "@project/path" (with one
+# project, plain relative paths work). Project names are unique across all
+# workspaces; a bare path is named after its last folder.
+#
+# Commands: every workspace inherits the standard git rules, then the
+# top-level [[command]] rules below, then its own [[workspace.command]] rules.
+# Rules for a program in a later layer replace that program's earlier rules;
+# exclude_commands drops inherited programs. `workbench-mcp check` prints the
+# result.
+
 [[workspace]]
-name = "code"
-path = "~/code"
+name = "personal"
+mode = "read_write"
+projects = ["~/code/api", "~/code/web"]
 
-# [[workspace]]
-# name = "ctu"
-# path = "~/work/ct-universe"
+[[workspace.command]]
+program = "cargo"
+subcommands = ["check", "build", "test", "clippy", "fmt", "tree", "metadata"]
+deny_args = ["--config", "-Z"]
+pass_env = ["RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN"]
+timeout_secs = 600
+
+[[workspace]]
+name = "client"
+mode = "read_only"
+projects = [{ name = "client-app", path = "~/work/app" }]
+exclude_commands = ["git"]
 
 [limits]
 # Sized for a developer workstation: an agent should rarely page, retry or be
@@ -105,46 +126,17 @@ max_sessions = 50    # oldest dropped beyond this, per book
 max_age_days = 90    # 0 = keep until pruned by max_sessions
 recall_chars = 1800  # size of the default recall list
 
-# ---- Command allowlist -------------------------------------------------
+# ---- Shared command rules ----------------------------------------------
 # No shell is ever used. The child gets a clean environment (PATH, HOME, LANG
 # plus what you list), stdin closed, its own process group, a timeout, and
-# output caps. Arguments that look like paths must stay inside a workspace.
+# output caps. Arguments that look like paths must stay inside the projects of
+# the workspace the command runs in.
 # WARNING: build tools (cargo, npm, make, python, go test…) run project code
 # with your user's rights. See docs/security.md.
-
-# Global git options (-c, -C, --git-dir, --work-tree…) only work before the
-# subcommand, and the subcommand must come first, so they cannot be passed.
-# That frees -c/-C for their per-command meanings (log -c, diff -C,
-# switch -c, commit -C). The long forms stay denied as a belt-and-braces.
-
-[[command]]
-program = "git"
-read_only = true
-subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "ls-tree", "rev-parse", "rev-list", "merge-base", "describe", "shortlog", "show-ref", "for-each-ref", "cat-file", "grep"]
-deny_args = ["--output", "--ext-diff", "--textconv", "--filters", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-index", "--open-files-in-pager", "-O"]
-
-[[command]]
-program = "git"
-read_only = false
-subcommands = ["add", "restore", "switch", "checkout", "stash", "branch", "mv", "rm", "reset", "tag", "merge", "cherry-pick", "revert"]
-deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify"]
-
-# commit has its own rule because there -n means --no-verify (skip hooks),
-# while add/mv/rm -n is a harmless dry run. value_flags lists short options
-# that take a value, so `-mnew` reads as `-m new`, not as a bundle with -n.
-[[command]]
-program = "git"
-read_only = false
-subcommands = ["commit"]
-deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify", "-n"]
-value_flags = ["-m", "-F", "-C", "-c", "-t"]
-
-# [[command]]
-# program = "cargo"
-# subcommands = ["check", "build", "test", "clippy", "fmt", "tree", "metadata"]
-# deny_args = ["--config", "-Z"]
-# pass_env = ["RUSTUP_HOME", "CARGO_HOME", "RUSTUP_TOOLCHAIN"]
-# timeout_secs = 600
+#
+# Rule fields: program, path (absolute, else looked up on PATH), subcommands
+# (first argument must be one), deny_args, value_flags, read_only (allowed in
+# read_only workspaces), timeout_secs, env, pass_env. See docs/commands.md.
 
 # [[command]]
 # program = "npm"

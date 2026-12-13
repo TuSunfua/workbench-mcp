@@ -1,16 +1,28 @@
-//! Confines every path to the workspace roots. See docs/architecture.md.
+//! Confines every path to the projects a connector was granted. See docs/architecture.md.
 
 use std::path::{Component, Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-use crate::config::Config;
+use crate::config::DenyConfig;
 
+/// A connector's view: the projects of its granted workspaces.
 #[derive(Debug)]
 pub struct PathGuard {
     roots: Vec<(String, PathBuf)>,
+    /// Workspace index of each root.
+    root_ws: Vec<usize>,
+    /// (name, writable) per workspace.
+    workspaces: Vec<(String, bool)>,
     deny: GlobSet,
     protected: Vec<PathBuf>,
+}
+
+/// One project as the guard sees it: name, canonical path, workspace index.
+pub struct GuardRoot {
+    pub name: String,
+    pub path: PathBuf,
+    pub ws: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -38,34 +50,33 @@ pub enum Intent {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PathError {
-    #[error("path is outside the workspace roots")]
+    #[error("path is outside your projects")]
     Outside,
     #[error("path is blocked by the deny list")]
     Denied,
     #[error("no such file or directory")]
     NotFound,
-    #[error("unknown workspace root '@{0}'")]
+    #[error("unknown project '@{0}'")]
     UnknownRoot(String),
     #[error("invalid path")]
     Invalid,
-    #[error("several workspaces fit; start the path with one of {0}")]
+    #[error("several projects fit; start the path with one of {0}")]
     PickRoot(String),
+    #[error("workspace '{0}' is read-only")]
+    ReadOnly(String),
+    #[error("path is in another workspace than the command's cwd")]
+    OtherWorkspace,
 }
 
 impl PathGuard {
-    pub fn new(cfg: &Config, config_path: Option<&Path>) -> anyhow::Result<Self> {
-        let mut roots = Vec::new();
-        for r in &cfg.workspace {
-            let canon = std::fs::canonicalize(&r.path).map_err(|e| {
-                anyhow::anyhow!("workspace '{}' ({}): {e}", r.name, r.path.display())
-            })?;
-            if !canon.is_dir() {
-                anyhow::bail!("workspace '{}' is not a directory", r.name);
-            }
-            roots.push((r.name.clone(), canon));
-        }
+    pub fn new(
+        roots: Vec<GuardRoot>,
+        workspaces: Vec<(String, bool)>,
+        deny: &DenyConfig,
+        protected: Vec<PathBuf>,
+    ) -> anyhow::Result<Self> {
         let mut b = GlobSetBuilder::new();
-        for p in cfg.deny.patterns.iter().chain(cfg.deny.extra.iter()) {
+        for p in deny.patterns.iter().chain(deny.extra.iter()) {
             let g = GlobBuilder::new(p)
                 .literal_separator(true)
                 .case_insensitive(true)
@@ -73,18 +84,27 @@ impl PathGuard {
                 .map_err(|e| anyhow::anyhow!("bad deny pattern {p}: {e}"))?;
             b.add(g);
         }
-        let deny = b.build()?;
-        let mut protected = Vec::new();
-        let dd = &cfg.server.data_dir;
-        protected.push(std::fs::canonicalize(dd).unwrap_or_else(|_| dd.clone()));
-        if let Some(cp) = config_path {
-            protected.push(std::fs::canonicalize(cp).unwrap_or_else(|_| cp.to_path_buf()));
-        }
         Ok(Self {
-            roots,
-            deny,
+            root_ws: roots.iter().map(|r| r.ws).collect(),
+            roots: roots.into_iter().map(|r| (r.name, r.path)).collect(),
+            workspaces,
+            deny: b.build()?,
             protected,
         })
+    }
+
+    pub fn workspace_of(&self, root: usize) -> usize {
+        self.root_ws[root]
+    }
+
+    /// Refuse writes into a project of a read-only workspace.
+    pub fn check_write(&self, root: usize) -> Result<(), PathError> {
+        let (name, writable) = &self.workspaces[self.root_ws[root]];
+        if *writable {
+            Ok(())
+        } else {
+            Err(PathError::ReadOnly(name.clone()))
+        }
     }
 
     pub fn roots(&self) -> &[(String, PathBuf)] {
@@ -257,8 +277,9 @@ impl PathGuard {
     }
 
     /// Heuristic check for command arguments that look like paths: absolute,
-    /// `~`, or containing `..`. They must resolve inside a root and not be denied.
-    pub fn check_arg_path(&self, cwd: &Path, arg: &str) -> Result<(), PathError> {
+    /// `~`, or containing `..`. They must resolve inside a project of the
+    /// cwd's workspace and not be denied.
+    pub fn check_arg_path(&self, cwd: &Resolved, arg: &str) -> Result<(), PathError> {
         let value = if arg.starts_with('-') {
             match arg.split_once('=') {
                 Some((_, v)) => v,
@@ -279,13 +300,16 @@ impl PathGuard {
         let p = if Path::new(value).is_absolute() {
             PathBuf::from(value)
         } else {
-            cwd.join(value)
+            cwd.abs.join(value)
         };
         let lexical = normalize(&p).ok_or(PathError::Outside)?;
         match self.locate(&lexical) {
-            Some((_, rel)) => {
+            Some((root, rel)) => {
                 if self.is_denied_rel(&rel) || self.is_protected(&lexical) {
                     return Err(PathError::Denied);
+                }
+                if self.root_ws[root] != self.root_ws[cwd.root] {
+                    return Err(PathError::OtherWorkspace);
                 }
                 Ok(())
             }
@@ -349,37 +373,33 @@ fn canonicalize_partial(p: &Path) -> Result<PathBuf, PathError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::*;
 
     fn guard(dir: &Path) -> PathGuard {
         guard_roots(dir, &["ws"])
     }
 
     fn guard_roots(dir: &Path, names: &[&str]) -> PathGuard {
-        let cfg = Config {
-            server: ServerConfig {
-                bind: "127.0.0.1:1".parse().unwrap(),
-                public_url: "https://x.example".into(),
-                data_dir: dir.join("data"),
-                mode: Mode::ReadOnly,
-                allow_non_loopback: false,
-                allowed_origins: vec![],
-            },
-            limits: Limits::default(),
-            workspace: names
-                .iter()
-                .map(|n| Root {
+        guard_ws(dir, &[(names, true)])
+    }
+
+    /// Workspaces of (project names, writable); projects live in dir/<name>.
+    fn guard_ws(dir: &Path, ws: &[(&[&str], bool)]) -> PathGuard {
+        let mut roots = vec![];
+        for (i, (names, _)) in ws.iter().enumerate() {
+            for n in *names {
+                roots.push(GuardRoot {
                     name: (*n).into(),
-                    path: dir.join(n),
-                })
-                .collect(),
-            deny: DenyConfig::default(),
-            commands: vec![],
-            oauth: OAuthConfig::default(),
-            context: Default::default(),
-            memory: Default::default(),
-        };
-        PathGuard::new(&cfg, None).unwrap()
+                    path: std::fs::canonicalize(dir.join(n)).unwrap(),
+                    ws: i,
+                });
+            }
+        }
+        let wss = ws
+            .iter()
+            .enumerate()
+            .map(|(i, (_, w))| (format!("w{i}"), *w))
+            .collect();
+        PathGuard::new(roots, wss, &DenyConfig::default(), vec![dir.join("data")]).unwrap()
     }
 
     fn setup() -> (tempfile::TempDir, PathGuard) {
@@ -507,10 +527,26 @@ mod tests {
     }
 
     #[test]
+    fn read_only_workspaces_and_arg_paths_across_workspaces() {
+        let (t, _) = setup();
+        std::fs::create_dir_all(t.path().join("ro")).unwrap();
+        let g = guard_ws(t.path(), &[(&["ws"], true), (&["ro"], false)]);
+        let a = g.resolve("@ws/src/main.rs", Intent::Existing).unwrap();
+        let b = g.resolve("@ro/x.txt", Intent::Create).unwrap();
+        assert!(g.check_write(a.root).is_ok());
+        assert!(matches!(g.check_write(b.root), Err(PathError::ReadOnly(_))));
+        let cwd = g.resolve("@ws", Intent::Existing).unwrap();
+        let ro = t.path().join("ro").canonicalize().unwrap();
+        assert!(matches!(
+            g.check_arg_path(&cwd, &ro.to_string_lossy()),
+            Err(PathError::OtherWorkspace)
+        ));
+    }
+
+    #[test]
     fn arg_paths() {
-        let (t, g) = setup();
-        let cwd = t.path().join("ws");
-        let cwd = std::fs::canonicalize(cwd).unwrap();
+        let (_t, g) = setup();
+        let cwd = g.resolve(".", Intent::Existing).unwrap();
         assert!(g.check_arg_path(&cwd, "src/main.rs").is_ok());
         assert!(g.check_arg_path(&cwd, "--manifest-path=/etc/x").is_err());
         assert!(g.check_arg_path(&cwd, "../outside.txt").is_err());

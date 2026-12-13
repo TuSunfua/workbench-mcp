@@ -1,36 +1,13 @@
+# Config for docker-compose.yml. The server sees only what is mounted at
+# /workspace; set public_url to your tunnel's hostname. Every option is in
+# config.example.toml.
+
 [server]
 bind = "127.0.0.1:8787"
-public_url = "https://mcp.example.com"
+public_url = "https://workbench.example.com"
 data_dir = "/data"
 mode = "read_only"
 
 [[workspace]]
-name = "workspace"
-path = "/workspace"
-
-# Global git options (-c, -C, --git-dir, --work-tree…) only work before the
-# subcommand, and the subcommand must come first, so they cannot be passed.
-# That frees -c/-C for their per-command meanings (log -c, diff -C,
-# switch -c, commit -C). The long forms stay denied as a belt-and-braces.
-
-[[command]]
-program = "git"
-read_only = true
-subcommands = ["status", "diff", "log", "show", "blame", "ls-files", "ls-tree", "rev-parse", "rev-list", "merge-base", "describe", "shortlog", "show-ref", "for-each-ref", "cat-file", "grep"]
-deny_args = ["--output", "--ext-diff", "--textconv", "--filters", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-index", "--open-files-in-pager", "-O"]
-
-[[command]]
-program = "git"
-read_only = false
-subcommands = ["add", "restore", "switch", "checkout", "stash", "branch", "mv", "rm", "reset", "tag", "merge", "cherry-pick", "revert"]
-deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify"]
-
-# commit has its own rule because there -n means --no-verify (skip hooks),
-# while add/mv/rm -n is a harmless dry run. value_flags lists short options
-# that take a value, so `-mnew` reads as `-m new`, not as a bundle with -n.
-[[command]]
-program = "git"
-read_only = false
-subcommands = ["commit"]
-deny_args = ["--output", "--exec", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir", "--work-tree", "--config-env", "--no-verify", "-n"]
-value_flags = ["-m", "-F", "-C", "-c", "-t"]
+name = "default"
+projects = ["/workspace"]
