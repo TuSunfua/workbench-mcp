@@ -184,7 +184,7 @@ pub fn base32_decode(s: &str) -> Option<Vec<u8>> {
 
 pub fn otpauth_url(secret_b32: &str, account: &str) -> String {
     format!(
-        "otpauth://totp/workbench-mcp:{}?secret={}&issuer=workbench-mcp&algorithm=SHA1&digits=6&period=30",
+        "otpauth://totp/workbench-mcp:{}?secret={}&issuer=workbench-mcp",
         url::form_urlencoded::byte_serialize(account.as_bytes()).collect::<String>(),
         secret_b32
     )

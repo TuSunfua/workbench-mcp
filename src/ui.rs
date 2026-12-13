@@ -32,6 +32,46 @@ pub fn note(msg: &str) {
     println!("{} {msg}", bold("note:"));
 }
 
+/// A QR code for the terminal, two modules per character cell. On a
+/// terminal it is drawn black on white whatever the theme; piped, light
+/// modules are blocks, which scans on a dark background.
+pub fn qr(data: &str) -> Option<String> {
+    let code = qrcode::QrCode::with_error_correction_level(data, qrcode::EcLevel::L).ok()?;
+    let w = code.width();
+    let colors = code.to_colors();
+    const QUIET: usize = 2;
+    let size = w + 2 * QUIET;
+    let dark = |x: usize, y: usize| {
+        (QUIET..QUIET + w).contains(&x)
+            && (QUIET..QUIET + w).contains(&y)
+            && colors[(y - QUIET) * w + (x - QUIET)] == qrcode::Color::Dark
+    };
+    let mut out = String::new();
+    for y in (0..size).step_by(2) {
+        let mut line = String::with_capacity(size * 3);
+        for x in 0..size {
+            let (top, bottom) = (dark(x, y), y + 1 < size && dark(x, y + 1));
+            let (top, bottom) = if color() {
+                (top, bottom)
+            } else {
+                (!top, !bottom && y + 1 < size)
+            };
+            line.push(match (top, bottom) {
+                (true, true) => '\u{2588}',
+                (true, false) => '\u{2580}',
+                (false, true) => '\u{2584}',
+                (false, false) => ' ',
+            });
+        }
+        if color() {
+            line = format!("\x1b[30;107m{line}\x1b[0m");
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
 /// Log lines: local time on a terminal, none under systemd (journald stamps
 /// them), level, message.
 pub fn init_logging() {
@@ -60,5 +100,33 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         unsafe { libc::localtime_r(&now, &mut tm) };
         write!(w, "{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn qr_cells_match_the_modules() {
+        let data =
+            "otpauth://totp/workbench-mcp:owner?secret=JBSWY3DPEHPK3PXP&issuer=workbench-mcp";
+        let code = qrcode::QrCode::with_error_correction_level(data, qrcode::EcLevel::L).unwrap();
+        let (w, colors) = (code.width(), code.to_colors());
+        let out = super::qr(data).unwrap();
+        let rows: Vec<Vec<char>> = out.lines().map(|l| l.chars().collect()).collect();
+        let size = w + 4;
+        assert_eq!(rows.len(), size.div_ceil(2));
+        for y in 0..size {
+            for x in 0..size {
+                let c = rows[y / 2][x];
+                let light = if y % 2 == 0 {
+                    matches!(c, '\u{2588}' | '\u{2580}')
+                } else {
+                    matches!(c, '\u{2588}' | '\u{2584}')
+                };
+                let inside = (2..w + 2).contains(&x) && (2..w + 2).contains(&y);
+                let dark = inside && colors[(y - 2) * w + (x - 2)] == qrcode::Color::Dark;
+                assert_eq!(light, !dark, "({x},{y})");
+            }
+        }
     }
 }

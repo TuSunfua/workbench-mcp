@@ -27,7 +27,7 @@ workbench-mcp init --public-url https://workbench.your-domain.com
 
 - `init` writes the config with the public URL only; it creates no workspace.
 - You type a password of at least 12 characters. Only its Argon2id hash is stored.
-- The command prints a TOTP `secret:` line and an `otpauth://` URL. In your authenticator app (Aegis, Google Authenticator, 1Password…) add an account, choose manual entry and paste the secret. The app then shows the 6-digit code the approval page asks for. If you lose it, `workbench-mcp passwd` makes a new one.
+- The command prints a small QR code, then the TOTP `secret:` and the `otpauth://` URL. Scan the QR code with your authenticator app (Aegis, Google Authenticator, 1Password…), or add an account by hand and paste the secret. The QR code is drawn black on white in a terminal; piped or with `NO_COLOR`, light squares are blocks, which scans on a dark background. The app then shows the 6-digit code the approval page asks for. If you lose it, `workbench-mcp passwd` makes a new one.
 
 Then create a workspace, name it yourself, and add its projects (folders agents may work in):
 

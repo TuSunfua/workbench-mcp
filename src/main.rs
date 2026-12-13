@@ -705,8 +705,12 @@ fn set_login(cfg: &Config, login: &LoginArgs) -> Result<()> {
                 "Add this to your authenticator app (Google Authenticator, Aegis, 1Password…):"
             )
         );
+        let url = secrets::otpauth_url(&s, "owner");
+        if let Some(code) = ui::qr(&url) {
+            println!("Scan this QR code, or enter the secret by hand:\n{code}");
+        }
         println!("  secret: {s}");
-        println!("  url:    {}", secrets::otpauth_url(&s, "owner"));
+        println!("  url:    {url}");
         println!("Keep it private. `workbench-mcp passwd` makes a new one.");
     }
     Ok(())
