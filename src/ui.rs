@@ -33,42 +33,58 @@ pub fn note(msg: &str) {
 }
 
 /// A QR code for the terminal, two modules per character cell, each line
-/// indented. On a terminal it is drawn black on white whatever the theme;
-/// piped, light modules are blocks, which scans on a dark background.
+/// indented, with a one-module light border on all four sides. On a
+/// terminal it is drawn black on white whatever the theme; piped, light
+/// modules are blocks, which scans on a dark background.
 pub fn qr(data: &str, indent: &str) -> Option<String> {
+    render_qr(data, indent, color())
+}
+
+fn render_qr(data: &str, indent: &str, color: bool) -> Option<String> {
     const QUIET: usize = 1;
     let code = qrcode::QrCode::with_error_correction_level(data, qrcode::EcLevel::L).ok()?;
     let w = code.width();
     let colors = code.to_colors();
     let size = w + 2 * QUIET;
-    let dark = |x: usize, y: usize| {
-        (QUIET..QUIET + w).contains(&x)
+    let light = |x: usize, y: usize| {
+        !((QUIET..QUIET + w).contains(&x)
             && (QUIET..QUIET + w).contains(&y)
-            && colors[(y - QUIET) * w + (x - QUIET)] == qrcode::Color::Dark
+            && colors[(y - QUIET) * w + (x - QUIET)] == qrcode::Color::Dark)
     };
     let mut out = String::new();
     for y in (0..size).step_by(2) {
-        let mut line = String::with_capacity(size * 3);
-        for x in 0..size {
-            let has_bottom = y + 1 < size;
-            let (top, bottom) = (dark(x, y), has_bottom && dark(x, y + 1));
-            let (top, bottom) = if color() {
-                (top, bottom)
-            } else {
-                (!top, has_bottom && !bottom)
-            };
-            line.push(match (top, bottom) {
-                (true, true) => '\u{2588}',
-                (true, false) => '\u{2580}',
-                (false, true) => '\u{2584}',
-                (false, false) => ' ',
-            });
-        }
-        if color() {
-            line = format!("\x1b[30;107m{line}\x1b[0m");
-        }
         out.push_str(indent);
-        out.push_str(&line);
+        // The size is odd, so the last row has no lower half: it is left
+        // in the terminal's own background, keeping the border even.
+        let lower = |x| (y + 1 < size).then(|| light(x, y + 1));
+        if color {
+            let mut last = None;
+            for x in 0..size {
+                let cell = (light(x, y), lower(x));
+                if last != Some(cell) {
+                    let fg = if cell.0 { 231 } else { 16 };
+                    match cell.1 {
+                        Some(l) => {
+                            let bg = if l { 231 } else { 16 };
+                            out.push_str(&format!("\x1b[38;5;{fg};48;5;{bg}m"));
+                        }
+                        None => out.push_str(&format!("\x1b[38;5;{fg};49m")),
+                    }
+                    last = Some(cell);
+                }
+                out.push('\u{2580}');
+            }
+            out.push_str("\x1b[0m");
+        } else {
+            for x in 0..size {
+                out.push(match (light(x, y), lower(x).unwrap_or(false)) {
+                    (true, true) => '\u{2588}',
+                    (true, false) => '\u{2580}',
+                    (false, true) => '\u{2584}',
+                    (false, false) => ' ',
+                });
+            }
+        }
         out.push('\n');
     }
     Some(out)
@@ -132,6 +148,31 @@ mod tests {
                 let dark = inside && colors[(y - 1) * w + (x - 1)] == qrcode::Color::Dark;
                 assert_eq!(light, !dark, "({x},{y})");
             }
+        }
+    }
+
+    #[test]
+    fn colored_qr_border_is_even() {
+        let data = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP";
+        let w = qrcode::QrCode::with_error_correction_level(data, qrcode::EcLevel::L)
+            .unwrap()
+            .width();
+        let out = super::render_qr(data, "", true).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), (w + 2).div_ceil(2));
+        let white_top = "\x1b[38;5;231;48;5;";
+        assert!(lines[0].starts_with(white_top), "top row is border");
+        let last = lines.last().unwrap();
+        assert!(
+            last.starts_with("\x1b[38;5;231;49m"),
+            "lower half left to the terminal"
+        );
+        assert!(
+            !last.contains("48;5;231"),
+            "no extra light band at the bottom"
+        );
+        for l in &lines {
+            assert_eq!(l.matches('\u{2580}').count(), w + 2);
         }
     }
 }

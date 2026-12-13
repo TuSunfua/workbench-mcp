@@ -21,7 +21,8 @@ File: `~/.config/workbench-mcp/config.toml` (or `-c`, or `WORKBENCH_MCP_CONFIG`)
 |---|---|
 | `/mcp` | the MCP endpoint: the connector URL agents add |
 | `/healthz` | liveness, prints `ok` |
-| `/icon.png`, `/logo.png`, `/favicon.ico` | the icon clients show for the connector (`serverInfo.icons`) and the approval page |
+| `/` | a short page saying what this is, with the icons linked |
+| `/icon.png`, `/favicon.ico`, `/favicon.png`, `/apple-touch-icon.png`, `/logo.png` | the icon for the connector (`serverInfo.icons`, `logo_uri` in the OAuth metadata) and the approval page |
 | `/authorize`, `/token`, `/register` | OAuth |
 | `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` | OAuth discovery |
 
@@ -49,8 +50,8 @@ subcommands = ["test"]
 - A project is a folder agents may work in, known by its path: absolute (or `~`), never `/`. It has no name. The same folder may be in several workspaces (for example read-write in one, read-only in another).
 - Projects of one workspace may not overlap (one inside another). A workspace may have no projects yet.
 - Agents use paths relative to the workspace's base: the deepest folder holding all its projects (`~/code` for the example above; with one project, the project itself). Absolute paths work too. A path outside every project is refused, even inside the base.
-- A connector gets the workspaces ticked when the owner approved it. With only one workspace, it is granted without asking. Change a grant by revoking the connector (`workbench-mcp connectors revoke <id>`) and connecting again.
-- Each agent session works in one workspace. The agent's first call is always `use_workspace`, even with one granted, and the pick holds until the session ends. Agents see the workspace's description, its projects (with a detected kind such as `rust` or `node` and their description) and the programs they may run, so they need not explore first.
+- A connector gets the workspaces ticked when the owner approved it. With only one workspace, it is granted without asking. Change it later without a new login: `workbench-mcp connectors <id> workspace add|remove|set <name>…` applies at once; a session in a removed workspace must pick again, and its running commands stop.
+- Each agent session works in one workspace. The agent's first call is always `use_workspace`, even with one granted, and the pick holds until the session ends. Agents see the workspace's description, its projects (with what they hold, such as `ts,python,docker`, found a few folders deep and ignoring dependency, build and cache folders, most files first; and their description) and the programs they may run, so they need not explore first.
 - Session memory is kept per workspace.
 
 ## Editing from the CLI

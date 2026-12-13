@@ -16,7 +16,7 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 
 | Module | Role |
 |---|---|
-| `main.rs` | CLI: `init`, `serve`, `check`, `workspace` (with `workspace <name> project`), `command`, `passwd`, `connectors list\|revoke`, `lock`, `unlock`, `memory` |
+| `main.rs` | CLI: `init`, `serve`, `check`, `workspace` (with `workspace <name> project`), `command`, `passwd`, `connectors list\|revoke-all\|<id> [workspace add\|remove\|set \| revoke]`, `lock`, `unlock`, `memory` |
 | `admin.rs` | `ConfigDoc`: config edits for the CLI with `toml_edit` (comments kept), validated before an atomic save |
 | `ui.rs` | CLI bold/dim (tty only, `NO_COLOR`), plain status lines and `note:`, log format |
 | `config.rs` | TOML config, validation, machine-sized limits, command layering |

@@ -57,7 +57,8 @@ enum Cmd {
         #[command(flatten)]
         login: LoginArgs,
     },
-    /// List connected agents, or sign them out.
+    /// List connectors; show one, change its workspaces or sign it out.
+    #[command(after_help = CONNECTORS_HELP)]
     Connectors {
         #[command(subcommand)]
         cmd: ConnectorsCmd,
@@ -212,15 +213,58 @@ enum CommandCmd {
 
 #[derive(Subcommand)]
 enum ConnectorsCmd {
-    /// One line per connector: id, name, granted workspaces.
+    /// One line per connector: id, name, workspaces.
     List,
-    /// Sign out connectors by id (they must connect again), or all with --all.
-    Revoke {
-        /// Connector ids from `connectors list`.
-        ids: Vec<String>,
-        /// Sign out every connector.
-        #[arg(long)]
-        all: bool,
+    /// Sign out every connector; each must connect again.
+    RevokeAll,
+    #[command(external_subcommand)]
+    Named(Vec<String>),
+}
+
+const CONNECTORS_HELP: &str = "\
+One connector, by id (or a unique start of it):
+  workbench-mcp connectors <id>                              show it
+  workbench-mcp connectors <id> workspace add <name>...
+  workbench-mcp connectors <id> workspace remove <name>...
+  workbench-mcp connectors <id> workspace set <name>...
+  workbench-mcp connectors <id> revoke
+Workspace changes apply at once, also to a running server, without a new
+login. `revoke` signs it out; it must connect again.";
+
+/// `connectors <id> ...`, parsed after the id.
+#[derive(Parser)]
+struct NamedConnector {
+    #[command(subcommand)]
+    cmd: Option<ConnectorCmd>,
+}
+
+#[derive(Subcommand)]
+enum ConnectorCmd {
+    /// Show it (the default).
+    Show,
+    /// Change the workspaces it may use.
+    Workspace {
+        #[command(subcommand)]
+        cmd: GrantCmd,
+    },
+    /// Sign it out; it must connect again.
+    Revoke,
+}
+
+#[derive(Subcommand)]
+enum GrantCmd {
+    Add {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    Remove {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
+    /// Replace the whole list.
+    Set {
+        #[arg(required = true)]
+        names: Vec<String>,
     },
 }
 
@@ -253,7 +297,7 @@ fn main() -> Result<()> {
         Cmd::Passwd { login } => {
             let cfg = Config::load(&config_path)?;
             set_login(&cfg, &login)?;
-            println!("A running server uses it at the next login. Agents already connected stay signed in; `workbench-mcp connectors revoke --all` signs them out.");
+            println!("A running server uses it at the next login. Agents already connected stay signed in; `workbench-mcp connectors revoke-all` signs them out.");
             Ok(())
         }
         Cmd::Serve => {
@@ -302,10 +346,7 @@ fn main() -> Result<()> {
             print!("{}", ui::dim(&app.cfg.limits.summary()));
             Ok(())
         }
-        Cmd::Connectors { cmd } => {
-            let cfg = Config::load(&config_path)?;
-            connectors_cmd(&cfg.server.data_dir, cmd)
-        }
+        Cmd::Connectors { cmd } => connectors_cmd(&config_path, cmd),
         Cmd::Lock => {
             let cfg = Config::load(&config_path)?;
             util::write_private_atomic(&server::disable_file(&cfg.server.data_dir), b"1")?;
@@ -328,9 +369,14 @@ fn main() -> Result<()> {
     }
 }
 
-fn connectors_cmd(dd: &std::path::Path, cmd: ConnectorsCmd) -> Result<()> {
+fn connectors_cmd(config_path: &Path, cmd: ConnectorsCmd) -> Result<()> {
     use workbench_mcp::oauth::store::Store;
+    let cfg = Config::load(config_path)?;
+    let dd = &cfg.server.data_dir;
     let store = Store::open(Some(dd.join("state.json")), 1, 1, 1000)?;
+    let all = Workspaces::new(&cfg, None, Some(&dd.join("projects.json")))?.all();
+    let current: Vec<String> = all.iter().map(|w| w.key()).collect();
+    let grant_text = |keys: &[String]| grant_text(keys, &current);
     match cmd {
         ConnectorsCmd::List => {
             let list = store.connectors();
@@ -339,51 +385,126 @@ fn connectors_cmd(dd: &std::path::Path, cmd: ConnectorsCmd) -> Result<()> {
             }
             for c in list {
                 println!(
-                    "{}  {:<28}  added {} UTC, {} live connection(s), workspaces: {}",
+                    "{}  {:<24}  {}",
                     c.client.client_id,
                     c.client.client_name.as_deref().unwrap_or("(unnamed)"),
-                    workbench_mcp::memory::fmt_time(c.client.created_at),
-                    c.connections,
-                    if c.workspaces.is_empty() {
-                        "none (connect again)".into()
-                    } else {
-                        c.workspaces
-                            .iter()
-                            .map(|k| workbench_mcp::workspace::grant_name(k))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    }
+                    grant_text(&c.workspaces)
                 );
             }
             Ok(())
         }
-        ConnectorsCmd::Revoke { ids, all } => {
-            if all == !ids.is_empty() {
-                bail!("give connector ids (see `workbench-mcp connectors list`) or --all");
-            }
-            // The running server applies the REVOKE file at its next request;
-            // also update state.json here for when it is stopped.
-            let lines = if all {
-                "all".to_string()
-            } else {
-                ids.join("\n")
-            };
-            util::write_private_atomic(&server::revoke_file(dd), lines.as_bytes())?;
-            if all {
-                store.revoke_all();
-                ui::ok("every connector is signed out and must connect again");
-            } else {
-                for id in &ids {
-                    if store.revoke_client(id) {
-                        ui::ok(&format!("signed out {id}"));
-                    } else {
-                        println!("No connector {id}; see `workbench-mcp connectors list`.");
-                    }
-                }
-            }
+        ConnectorsCmd::RevokeAll => {
+            server::queue_connector_change(dd, "revoke all")?;
+            store.revoke_all();
+            ui::ok("every connector is signed out and must connect again");
             Ok(())
         }
+        ConnectorsCmd::Named(args) => {
+            let given = args.first().cloned().unwrap_or_default();
+            let parsed = NamedConnector::try_parse_from(
+                std::iter::once(format!("workbench-mcp connectors {given}"))
+                    .chain(args.into_iter().skip(1)),
+            )
+            .unwrap_or_else(|e| e.exit());
+            let list = store.connectors();
+            let found: Vec<_> = list
+                .iter()
+                .filter(|c| c.client.client_id.starts_with(&given) && given.len() >= 4)
+                .collect();
+            let c = match found.as_slice() {
+                [c] => *c,
+                [] => bail!("no connector '{given}'; see `workbench-mcp connectors list`"),
+                _ => bail!(
+                    "'{given}' fits {} connectors; give more of the id",
+                    found.len()
+                ),
+            };
+            let id = c.client.client_id.clone();
+            let name = c.client.client_name.as_deref().unwrap_or("(unnamed)");
+            match parsed.cmd.unwrap_or(ConnectorCmd::Show) {
+                ConnectorCmd::Show => {
+                    println!("{}  {}", ui::bold(&id), name);
+                    println!(
+                        "  added {} UTC, {} live connection(s)",
+                        workbench_mcp::memory::fmt_time(c.client.created_at),
+                        c.connections
+                    );
+                    println!("  workspaces: {}", grant_text(&c.workspaces));
+                    Ok(())
+                }
+                ConnectorCmd::Revoke => {
+                    server::queue_connector_change(dd, &format!("revoke {id}"))?;
+                    store.revoke_client(&id);
+                    ui::ok(&format!("signed out {id}; it must connect again"));
+                    Ok(())
+                }
+                ConnectorCmd::Workspace { cmd } => {
+                    if c.connections == 0 {
+                        bail!("{id} has no live connection; it picks workspaces when it connects again");
+                    }
+                    let key_of = |n: &String| -> Result<String> {
+                        all.iter()
+                            .find(|w| &w.name == n)
+                            .map(|w| w.key())
+                            .with_context(|| {
+                                format!("no workspace '{n}'; see `workbench-mcp workspace list`")
+                            })
+                    };
+                    let mut keys: Vec<String> = match &cmd {
+                        GrantCmd::Set { .. } => vec![],
+                        _ => c.workspaces.clone(),
+                    };
+                    match cmd {
+                        GrantCmd::Add { names } | GrantCmd::Set { names } => {
+                            for n in &names {
+                                let k = key_of(n)?;
+                                if !keys.contains(&k) {
+                                    keys.push(k);
+                                }
+                            }
+                        }
+                        GrantCmd::Remove { names } => {
+                            for n in &names {
+                                if !keys.iter().any(|k| grant_name(k) == n) {
+                                    bail!("{id} does not have '{n}'");
+                                }
+                            }
+                            keys.retain(|k| !names.iter().any(|n| grant_name(k) == n));
+                        }
+                    }
+                    if keys.is_empty() {
+                        bail!("that leaves no workspace; use `workbench-mcp connectors {given} revoke`");
+                    }
+                    keys.sort();
+                    server::queue_connector_change(dd, &format!("grant {id} {}", keys.join(" ")))?;
+                    store.set_workspaces(&id, &keys);
+                    ui::ok(&format!("{id} now has: {}", grant_text(&keys)));
+                    Ok(())
+                }
+            }
+        }
     }
+}
+
+fn grant_name(key: &str) -> &str {
+    workbench_mcp::workspace::grant_name(key)
+}
+
+/// Granted workspaces by name; one removed or renamed since shows as gone.
+fn grant_text(keys: &[String], current: &[String]) -> String {
+    if keys.is_empty() {
+        return "no workspace (connect again)".into();
+    }
+    keys.iter()
+        .map(|k| {
+            if current.contains(k) {
+                grant_name(k).to_string()
+            } else {
+                format!("{} (gone)", grant_name(k))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn memory_cmd(dir: &std::path::Path, cmd: MemoryCmd) -> Result<()> {

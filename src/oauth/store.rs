@@ -468,16 +468,47 @@ impl Store {
 
     /// Does any token of this family still work?
     pub fn family_alive(&self, family: &str) -> bool {
+        self.family_grant(family).is_some()
+    }
+
+    /// The workspaces a family's working tokens grant; None when none works.
+    pub fn family_grant(&self, family: &str) -> Option<Vec<String>> {
         let g = lock(&self.inner);
         let now = now_secs();
-        g.p.access.values().any(|a| {
-            a.family == family && a.expires_at > now && g.p.clients.contains_key(&a.client_id)
-        }) || g.p.refresh.values().any(|r| {
-            r.family == family
-                && !r.used
-                && r.expires_at > now
-                && g.p.clients.contains_key(&r.client_id)
-        })
+        let live = |id: &str| g.p.clients.contains_key(id);
+        g.p.access
+            .values()
+            .find(|a| a.family == family && a.expires_at > now && live(&a.client_id))
+            .map(|a| a.workspaces.clone())
+            .or_else(|| {
+                g.p.refresh
+                    .values()
+                    .find(|r| {
+                        r.family == family && !r.used && r.expires_at > now && live(&r.client_id)
+                    })
+                    .map(|r| r.workspaces.clone())
+            })
+    }
+
+    /// Change the workspaces every connection of a connector grants, at
+    /// once and without a new approval. False for an unknown connector.
+    pub fn set_workspaces(&self, client_id: &str, workspaces: &[String]) -> bool {
+        let mut g = lock(&self.inner);
+        if !g.p.clients.contains_key(client_id) {
+            return false;
+        }
+        for r in
+            g.p.refresh
+                .values_mut()
+                .filter(|r| r.client_id == client_id)
+        {
+            r.workspaces = workspaces.to_vec();
+        }
+        for a in g.p.access.values_mut().filter(|a| a.client_id == client_id) {
+            a.workspaces = workspaces.to_vec();
+        }
+        self.save(&mut g);
+        true
     }
 
     /// Sign out one connector: drop the client and all its tokens.
@@ -611,6 +642,28 @@ mod tests {
         assert!(!text.contains(&t.refresh_token));
         let s2 = Store::open(Some(path), 3600, 3600, 5).unwrap();
         assert!(s2.validate_access(&t.access_token).is_some());
+    }
+
+    #[test]
+    fn set_workspaces_changes_every_connection() {
+        let s = Store::open(None, 3600, 3600, 5).unwrap();
+        let (cid, ta) = flow(&s);
+        let fam = s.validate_access(&ta.access_token).unwrap().family;
+        assert!(s.set_workspaces(&cid, &["x@1".into(), "y@2".into()]));
+        assert_eq!(
+            s.validate_access(&ta.access_token).unwrap().workspaces,
+            vec!["x@1".to_string(), "y@2".to_string()]
+        );
+        assert_eq!(s.family_grant(&fam).unwrap().len(), 2);
+        let t2 = s.refresh(&ta.refresh_token, &cid).unwrap();
+        assert_eq!(
+            s.validate_access(&t2.access_token)
+                .unwrap()
+                .workspaces
+                .len(),
+            2
+        );
+        assert!(!s.set_workspaces("nope", &["x@1".into()]));
     }
 
     #[test]

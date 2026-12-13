@@ -44,6 +44,7 @@ pub async fn as_metadata(State(app): State<App>) -> Json<Value> {
     let o = app.cfg.public_origin();
     Json(json!({
         "issuer": o,
+        "logo_uri": format!("{o}/icon.png"),
         "authorization_endpoint": format!("{o}/authorize"),
         "token_endpoint": format!("{o}/token"),
         "registration_endpoint": format!("{o}/register"),
@@ -367,46 +368,50 @@ fn consent(
     let mut body = String::new();
     let _ = write!(
         body,
-        "<p class=lead><b>{}</b> wants to work on code on this machine.</p>\
-         <p class=muted>After approval it is sent back to <b>{}</b>.</p>",
+        "<p><b>{}</b> wants to read and change code on this machine. \
+         After you approve, you return to <code>{}</code>.</p>",
         html_escape(&app_label),
         html_escape(&host),
     );
     if loopback {
-        body.push_str("<p class=warn>This is a local app (CLI/IDE agent). Approve only if you just started the connection yourself on that computer: any program there can listen on a localhost port.</p>");
+        body.push_str("<p class=note>This is a local app (CLI or IDE agent). Approve only if you just started this connection yourself on that computer: any program there can listen on a localhost port.</p>");
+    }
+    if let Some(e) = err {
+        let _ = write!(body, "<p class=err>{}</p>", html_escape(e));
     }
     let all = app.workspaces.all();
-    let card = |w: &crate::workspace::Workspace, input: &str| {
+    let row = |w: &crate::workspace::Workspace, input: &str| {
         let projects: Vec<String> = w
             .projects
             .iter()
             .map(|p| p.path.display().to_string())
             .collect();
-        let (cls, mode) = if w.writable() {
-            ("rw", "read-write")
+        let mode = if w.writable() {
+            "read-write"
         } else {
-            ("ro", "read-only")
+            "read-only"
         };
         format!(
-            "<label class=ws>{input}<span><b>{}</b> <i class={cls}>{mode}</i>{}<small>{}</small></span></label>",
+            "<label class=ws>{input}<span><span class=name>{}</span> <span class=mode>{mode}</span>{}\
+             <span class=paths>{}</span></span></label>",
             html_escape(&w.name),
             w.description
                 .as_deref()
-                .map(|d| format!("<small>{}</small>", html_escape(d)))
+                .map(|d| format!("<span class=desc>{}</span>", html_escape(d)))
                 .unwrap_or_default(),
-            html_escape(&projects.join(", "))
+            html_escape(&projects.join("  "))
         )
     };
     let mut boxes = String::new();
     if let [w] = all.as_slice() {
-        boxes.push_str("<p class=h>Workspace</p>");
+        boxes.push_str("<p class=label>Workspace</p><div class=list>");
         let input = format!(
             "<input type=hidden name='ws_{}' value=on>",
             html_escape(&w.key())
         );
-        boxes.push_str(&card(w, &input));
+        boxes.push_str(&row(w, &input));
     } else {
-        boxes.push_str("<p class=h>Workspaces it may use <span class=muted>(it sees nothing of the others; each session picks one)</span></p>");
+        boxes.push_str("<p class=label>Workspaces it may use</p><div class=list>");
         for w in all.iter() {
             let input = format!(
                 "<input type=checkbox name='ws_{}'{}>",
@@ -417,23 +422,23 @@ fn consent(
                     ""
                 }
             );
-            boxes.push_str(&card(w, &input));
+            boxes.push_str(&row(w, &input));
         }
     }
-    if let Some(e) = err {
-        let _ = write!(body, "<p class=err>{}</p>", html_escape(e));
-    }
+    boxes.push_str(
+        "</div><p class=hint>It sees nothing outside these. Each session works in one.</p>",
+    );
     let totp = if app.secrets().totp_enabled() {
-        "<label>Authenticator code<input name=totp inputmode=numeric autocomplete=one-time-code pattern='[0-9]{6}' required></label>"
+        "<label class=field>Authenticator code<input name=totp inputmode=numeric autocomplete=one-time-code pattern='[0-9]{6}' maxlength=6 required></label>"
     } else {
         ""
     };
     let _ = write!(body,
         "<form method=post action=/authorize>\
          <input type=hidden name=pending value='{}'>{}\
-         <label>Owner password<input type=password name=password autocomplete=current-password required autofocus></label>{}\
-         <div class=row><button name=action value=approve>Approve</button>\
-         <button name=action value=deny formnovalidate class=sec>Deny</button></div></form>",
+         <label class=field>Owner password<input type=password name=password autocomplete=current-password required autofocus></label>{}\
+         <div class=actions><button name=action value=deny formnovalidate class=secondary>Deny</button>\
+         <button name=action value=approve>Approve</button></div></form>",
         html_escape(id),
         boxes,
         totp
@@ -647,13 +652,13 @@ pub async fn token(State(app): State<App>, headers: HeaderMap, body: Bytes) -> R
     }
 }
 
-fn page(title: &str, body: &str) -> String {
+pub fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content='width=device-width,initial-scale=1'>\
-         <link rel=icon href=/icon.png><title>{t} · Workbench</title><style>{css}</style></head>\
-         <body><main><div class=brand><img src=/icon.png alt=''><div><b>Workbench</b><span>MCP server on this machine</span></div></div>\
-         <h1>{t}</h1>{b}</main></body></html>",
+         <link rel=icon href=/icon.png type=image/png><link rel=apple-touch-icon href=/apple-touch-icon.png><title>{t} · Workbench</title><style>{css}</style></head>\
+         <body><main><header><img src=/icon.png alt='' width=24 height=24><span>Workbench</span></header>\
+         <h1>{t}</h1>{b}<footer>Only the owner of this machine can approve a connection.</footer></main></body></html>",
         t = html_escape(title),
         b = body,
         css = PAGE_CSS
@@ -661,20 +666,30 @@ fn page(title: &str, body: &str) -> String {
 }
 
 const PAGE_CSS: &str = "\
-:root{color-scheme:light dark;--bg:#eef1f7;--card:#fff;--fg:#151a26;--mut:#5d6679;--line:#dce1eb;--acc:#2f6fed}\
-@media(prefers-color-scheme:dark){:root{--bg:#0a0d17;--card:#121726;--fg:#e9ecf3;--mut:#98a1b3;--line:#262d3f}}\
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
-background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif}\
-main{width:100%;max-width:440px;margin:24px 16px;padding:28px;background:var(--card);border:1px solid var(--line);border-radius:16px}\
-.brand{display:flex;align-items:center;gap:12px;margin-bottom:20px}.brand img{width:44px;height:44px;border-radius:11px;background:#0a0d17}\
-.brand b{display:block;font-size:17px}.brand span,.muted,small{color:var(--mut);font-size:13px}\
-h1{font-size:20px;margin:0 0 10px}p{margin:8px 0}.lead{font-size:16px}.h{margin:18px 0 6px;font-weight:600}\
-.ws{display:flex;gap:10px;align-items:flex-start;margin:8px 0;padding:10px 12px;border:1px solid var(--line);border-radius:10px}\
-.ws small{display:block}.ws i{font-style:normal;font-size:12px;padding:1px 8px;border-radius:99px;margin-left:4px}\
-.rw{background:#2f6fed22;color:var(--acc)}.ro{background:#8881;color:var(--mut)}\
-label{display:block;margin:14px 0 0;font-weight:500}\
-input{display:block;width:100%;margin-top:6px;padding:10px 12px;font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:9px}\
-input:focus{outline:2px solid var(--acc);border-color:transparent}.ws input{width:auto;margin:4px 0 0}\
-.row{display:flex;gap:10px;margin-top:20px}button{flex:1;padding:11px;font:inherit;font-weight:600;border-radius:9px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer}\
-button.sec{background:transparent;color:var(--fg);border-color:var(--line)}\
-.err,.warn{padding:9px 12px;border-radius:9px}.err{color:#d6332a;background:#d6332a14}.warn{color:#b26a00;background:#f5a62318}";
+:root{color-scheme:light dark;--bg:#fff;--fg:#18181b;--mut:#71717a;--line:#e4e4e7;--soft:#fafafa;--btn:#18181b;--btnfg:#fff}\
+@media(prefers-color-scheme:dark){:root{--bg:#0c0c0e;--fg:#ececee;--mut:#8b8b94;--line:#27272a;--soft:#141417;--btn:#ececee;--btnfg:#0c0c0e}}\
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);\
+font:14px/1.55 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,system-ui,sans-serif;-webkit-font-smoothing:antialiased}\
+main{max-width:400px;margin:0 auto;padding:56px 20px 40px}\
+header{display:flex;align-items:center;gap:10px;padding-bottom:20px;margin-bottom:28px;border-bottom:1px solid var(--line);font-weight:600}\
+header img{border-radius:6px}\
+h1{font-size:20px;font-weight:600;letter-spacing:-.01em;margin:0 0 12px}p{margin:0 0 12px}\
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;padding:1px 5px;border:1px solid var(--line);border-radius:4px;background:var(--soft)}\
+.label{margin:24px 0 8px;font-size:13px;font-weight:500}\
+.list{border:1px solid var(--line);border-radius:8px}\
+.ws{display:flex;gap:12px;align-items:flex-start;padding:12px 14px;cursor:pointer}.ws+.ws{border-top:1px solid var(--line)}\
+.ws input{margin:3px 0 0;accent-color:var(--fg)}\
+.name{font-weight:500}.mode{color:var(--mut);font-size:12px;margin-left:6px}\
+.desc,.paths{display:block;color:var(--mut);font-size:13px}.paths{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}\
+.hint{margin:8px 0 0;color:var(--mut);font-size:12.5px}\
+.field{display:block;margin-top:20px;font-size:13px;font-weight:500}\
+.field input{display:block;width:100%;height:38px;margin-top:6px;padding:0 12px;font:inherit;color:inherit;\
+background:var(--bg);border:1px solid var(--line);border-radius:6px}\
+.field input:focus{outline:none;border-color:var(--fg);box-shadow:0 0 0 1px var(--fg)}\
+.actions{display:flex;justify-content:flex-end;gap:8px;margin-top:28px}\
+button{height:36px;padding:0 16px;font:inherit;font-weight:500;border-radius:6px;border:1px solid var(--btn);background:var(--btn);color:var(--btnfg);cursor:pointer}\
+button.secondary{background:transparent;color:var(--fg);border-color:var(--line)}button:hover{opacity:.88}\
+.err,.note{margin:16px 0;padding:10px 12px;border:1px solid;border-radius:6px;font-size:13px}\
+.err{color:#b91c1c;border-color:#fca5a5}.note{color:var(--fg);border-color:var(--line);background:var(--soft)}\
+@media(prefers-color-scheme:dark){.err{color:#f87171;border-color:#7f1d1d}}\
+footer{margin-top:40px;padding-top:16px;border-top:1px solid var(--line);color:var(--mut);font-size:12px}";

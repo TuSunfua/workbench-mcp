@@ -39,7 +39,7 @@ Defended against:
 - A stranger who knows the URL: without a token they only see public metadata; a token needs the approval page with your password and TOTP.
 - A leaked `state.json` or `audit.log`: hashes only, nothing usable.
 - An agent (or prompt injection in code or issues it reads) trying to read `~/.ssh`, `.env` or files outside its projects, overwrite files, run `bash -c`, `curl | sh`, `git -c core.pager=…` or `git diff --no-index /etc/passwd`.
-- A stolen token: it expires within an hour; a reused refresh token kills its family; `connectors revoke` and `lock` take effect at once.
+- A stolen token: it expires within an hour; a reused refresh token kills its family; `connectors <id> revoke`, `connectors revoke-all`, `connectors <id> workspace remove` and `lock` take effect at once.
 
 Not defended against; weigh these yourself:
 - **Allowing a build tool means allowing arbitrary code.** `cargo build` runs `build.rs`, `npm test`/`npm run` run `package.json` scripts, and `make`, `pytest`, `go test`… all run code from the repo as the server's user. A malicious repo (or an agent hit by prompt injection editing `build.rs` in read_write mode) can then read anything that user can, denied files included. If you enable these, run the server as a **dedicated user** or in **Docker** with only the needed repos mounted.

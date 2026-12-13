@@ -53,7 +53,7 @@ pub struct AppState {
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     disable_file: PathBuf,
-    revoke_file: PathBuf,
+    control_file: PathBuf,
 }
 
 pub type App = Arc<AppState>;
@@ -64,8 +64,8 @@ pub fn auth_file(data_dir: &Path) -> PathBuf {
 pub fn disable_file(data_dir: &Path) -> PathBuf {
     data_dir.join("DISABLED")
 }
-pub fn revoke_file(data_dir: &Path) -> PathBuf {
-    data_dir.join("REVOKE")
+pub fn control_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("CONNECTORS")
 }
 
 impl AppState {
@@ -162,7 +162,7 @@ impl AppState {
             allowed_hosts,
             allowed_origins,
             disable_file: disable_file(&dd),
-            revoke_file: revoke_file(&dd),
+            control_file: control_file(&dd),
             cfg: Arc::new(cfg),
         }))
     }
@@ -195,9 +195,12 @@ pub fn router(app: App) -> Router {
             get(crate::oauth::authorize_get).post(crate::oauth::authorize_post),
         )
         .route("/token", post(crate::oauth::token))
+        .route("/", get(home))
         .route("/healthz", get(|| async { "ok" }))
         .route("/icon.png", get(|| async { png(ICON) }))
         .route("/favicon.ico", get(|| async { png(ICON) }))
+        .route("/favicon.png", get(|| async { png(ICON) }))
+        .route("/apple-touch-icon.png", get(|| async { png(TOUCH_ICON) }))
         .route("/logo.png", get(|| async { png(LOGO) }))
         .layer(middleware::from_fn_with_state(app.clone(), guard_layer))
         .layer(DefaultBodyLimit::max(body_limit))
@@ -205,6 +208,20 @@ pub fn router(app: App) -> Router {
 }
 
 pub const ICON: &[u8] = include_bytes!("../assets/icon.png");
+const TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
+
+/// The root page: what this server is, and its icons for whoever looks
+/// for them there. Nothing about workspaces or the machine.
+async fn home(State(app): State<App>) -> axum::response::Html<String> {
+    axum::response::Html(crate::oauth::page(
+        "MCP server",
+        &format!(
+            "<p>Add <code>{}/mcp</code> as a custom connector in your agent. \
+             You approve it here with the owner password.</p>",
+            crate::util::html_escape(&app.cfg.public_origin())
+        ),
+    ))
+}
 const LOGO: &[u8] = include_bytes!("../assets/logo.png");
 
 fn png(bytes: &'static [u8]) -> Response {
@@ -261,8 +278,8 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
         )
             .into_response();
     }
-    if app.revoke_file.exists() {
-        apply_revocations(&app);
+    if app.control_file.exists() {
+        apply_connector_changes(&app);
     }
     // A short burst queues for a moment; only a sustained flood gets 503.
     let Ok(Ok(_permit)) = tokio::time::timeout(REQUEST_QUEUE_WAIT, app.req_sem.acquire()).await
@@ -297,26 +314,48 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
     resp
 }
 
-/// `workbench-mcp connectors revoke` writes client ids (or `all`), one per
-/// line, to the REVOKE file; the running server applies and removes it.
-fn apply_revocations(app: &AppState) {
-    let text = std::fs::read_to_string(&app.revoke_file).unwrap_or_default();
-    let _ = std::fs::remove_file(&app.revoke_file);
-    let ids: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if ids.is_empty() || ids.contains(&"all") || ids.contains(&"1") {
-        app.store.revoke_all();
-        app.audit.log("revoke_all", json!({}));
-        tracing::warn!("all connectors signed out");
-        return;
+/// Queue a connector change for the running server, one line each:
+/// `revoke <id>`, `revoke all`, or `grant <id> <key>...` (the full list).
+/// The server applies the file at its next request and removes it; the
+/// CLI also changes `state.json` itself for when no server runs.
+pub fn queue_connector_change(data_dir: &Path, line: &str) -> anyhow::Result<()> {
+    let f = control_file(data_dir);
+    let mut text = std::fs::read_to_string(&f).unwrap_or_default();
+    if text.len() > 64 * 1024 {
+        anyhow::bail!("{} is full; start the server to apply it", f.display());
     }
-    for id in ids {
-        if app.store.revoke_client(id) {
-            app.audit.log("revoke", json!({"client_id": id}));
-            tracing::warn!("connector {id} signed out");
+    text.push_str(line);
+    text.push('\n');
+    crate::util::write_private_atomic(&f, text.as_bytes())?;
+    Ok(())
+}
+
+fn apply_connector_changes(app: &AppState) {
+    let text = std::fs::read_to_string(&app.control_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&app.control_file);
+    for line in text.lines().take(1000) {
+        let mut words = line.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some("revoke"), Some("all")) => {
+                app.store.revoke_all();
+                app.audit.log("revoke_all", json!({}));
+                tracing::warn!("all connectors signed out");
+            }
+            (Some("revoke"), Some(id)) => {
+                if app.store.revoke_client(id) {
+                    app.audit.log("revoke", json!({"client_id": id}));
+                    tracing::warn!("connector {id} signed out");
+                }
+            }
+            (Some("grant"), Some(id)) => {
+                let keys: Vec<String> = words.map(String::from).collect();
+                if !keys.is_empty() && app.store.set_workspaces(id, &keys) {
+                    app.audit
+                        .log("grant", json!({"client_id": id, "workspaces": keys}));
+                    tracing::info!("connector {id} now has: {}", keys.join(", "));
+                }
+            }
+            _ => {}
         }
     }
 }

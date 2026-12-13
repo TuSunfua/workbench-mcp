@@ -720,7 +720,7 @@ async fn full_flow() {
     .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     std::fs::remove_file(e.data.join("DISABLED")).unwrap();
-    std::fs::write(e.data.join("REVOKE"), "all").unwrap();
+    workbench_mcp::server::queue_connector_change(&e.data, "revoke all").unwrap();
     let (s, _, _) = send(
         &e.app,
         req("POST", "/mcp")
@@ -730,7 +730,7 @@ async fn full_flow() {
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    assert!(!Path::new(&e.data.join("REVOKE")).exists());
+    assert!(!Path::new(&e.data.join("CONNECTORS")).exists());
 
     // Audit log has entries but no secrets.
     let audit = std::fs::read_to_string(e.data.join("audit.log")).unwrap();
@@ -2089,4 +2089,53 @@ async fn project_folder_that_goes_and_comes_back_is_picked_up() {
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let (txt, _) = stool(&e, &access, &s, "list_dir", json!({"depth":1})).await;
     assert!(txt.contains(" added "), "{txt}");
+}
+
+#[tokio::test]
+async fn connector_workspaces_change_without_reconnecting() {
+    let e = setup_full(
+        "[[workspace]]\nname = \"main\"\nmode = \"read_write\"\nprojects = [\"{WS}\"]\n\
+         [[workspace]]\nname = \"other\"\nprojects = [\"{TMP}/two\"]\n",
+        "[[command]]\nprogram = \"sleep\"\nread_only = true\n",
+    );
+    let hist: Value =
+        serde_json::from_str(&std::fs::read_to_string(e.data.join("projects.json")).unwrap())
+            .unwrap();
+    let key = |n: &str| format!("{n}@{}", hist[n]["id"].as_str().unwrap());
+    let (cid, access, _) = connect_with(&e, 0, &[("ws_main", "on")]).await;
+    let s1 = init(&e, &access).await;
+    let (txt, _) = stool(
+        &e,
+        &access,
+        &s1,
+        "run_command",
+        json!({"program":"sleep","args":["30"],"wait_secs":0}),
+    )
+    .await;
+    let job = job_id(&txt);
+    let grant = |keys: &[&str]| {
+        let keys: Vec<String> = keys.iter().map(|n| key(n)).collect();
+        workbench_mcp::server::queue_connector_change(
+            &e.data,
+            &format!("grant {cid} {}", keys.join(" ")),
+        )
+        .unwrap();
+    };
+
+    // Add "other": a new session can pick it with the same token.
+    grant(&["main", "other"]);
+    let (s2, body) = init_bare(&e, &access).await;
+    assert!(body.contains("other (read_only)"), "{body}");
+    let (txt, err) = stool(&e, &access, &s2, "use_workspace", json!({"name":"other"})).await;
+    assert!(!err, "{txt}");
+
+    // Remove "main": its session and its command stop at once.
+    grant(&["other"]);
+    let (txt, err) = stool(&e, &access, &s1, "read_file", json!({"path":"src/lib.rs"})).await;
+    assert!(err && txt.contains("call use_workspace first"), "{txt}");
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    grant(&["main"]);
+    let s3 = init(&e, &access).await;
+    let (txt, _) = stool(&e, &access, &s3, "read_output", json!({"id": job})).await;
+    assert!(txt.contains("no longer has this workspace"), "{txt}");
 }

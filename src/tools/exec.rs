@@ -460,8 +460,11 @@ struct Allowed {
 
 impl Allowed {
     fn refused(&self, app: &App) -> Option<&'static str> {
-        if !app.store.family_alive(&self.family) {
+        let Some(grant) = app.store.family_grant(&self.family) else {
             return Some("stopped: its connector was signed out");
+        };
+        if !grant.contains(&self.ws) {
+            return Some("stopped: its connector no longer has this workspace");
         }
         let all = app.workspaces.all();
         let Some(w) = all.iter().find(|w| w.key() == self.ws) else {

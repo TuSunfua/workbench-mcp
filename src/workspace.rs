@@ -1,10 +1,10 @@
 //! Workspaces, reloaded when the config file changes. See docs/architecture.md.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ pub struct Project {
     /// Canonical path.
     pub path: PathBuf,
     pub description: Option<String>,
-    /// Detected from marker files ("rust", "node/ts"…), empty when unknown.
+    /// Languages and tools found in it, most files first ("rust,ts,docker"); empty when unknown.
     pub kind: String,
 }
 
@@ -493,51 +493,220 @@ pub fn grant_name(key: &str) -> &str {
     key.split_once('@').map_or(key, |(n, _)| n)
 }
 
-/// What a project is, from the files at its root.
+/// What a project is: its languages and tools, most files first. A bounded,
+/// gitignore-aware walk that skips dependency, build and cache folders;
+/// cached for a while so reloads stay cheap.
 fn kind(dir: &Path) -> String {
-    const MARKERS: &[(&str, &str)] = &[
-        ("Cargo.toml", "rust"),
-        ("go.mod", "go"),
-        ("pyproject.toml", "python"),
-        ("requirements.txt", "python"),
-        ("setup.py", "python"),
-        ("pom.xml", "java"),
-        ("build.gradle", "java"),
-        ("build.gradle.kts", "kotlin"),
-        ("Gemfile", "ruby"),
-        ("composer.json", "php"),
-        ("mix.exs", "elixir"),
-        ("pubspec.yaml", "dart"),
-        ("Package.swift", "swift"),
-        ("CMakeLists.txt", "cmake"),
-        ("Makefile", "make"),
-        ("Dockerfile", "docker"),
-        ("compose.yaml", "docker"),
-        ("docker-compose.yml", "docker"),
-    ];
-    let has = |f: &str| dir.join(f).exists();
-    let mut out: Vec<&str> = Vec::new();
-    if has("package.json") {
-        out.push(if has("tsconfig.json") {
-            "node/ts"
-        } else {
-            "node"
-        });
-    }
-    for (file, k) in MARKERS {
-        if !out.contains(k) && has(file) {
-            out.push(k);
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, (u64, String)>>> =
+        LazyLock::new(Default::default);
+    let now = crate::util::now_secs();
+    if let Some((at, k)) = crate::util::lock(&CACHE).get(dir) {
+        if now < at + KIND_CACHE_SECS {
+            return k.clone();
         }
-        if out.len() == 3 {
+    }
+    let k = scan_kind(dir);
+    let mut c = crate::util::lock(&CACHE);
+    if c.len() > 1000 {
+        c.clear();
+    }
+    c.insert(dir.to_path_buf(), (now, k.clone()));
+    k
+}
+
+const KIND_CACHE_SECS: u64 = 600;
+const KIND_MAX_DEPTH: usize = 5;
+const KIND_MAX_ENTRIES: usize = 20_000;
+const KIND_MAX_SHOWN: usize = 6;
+
+/// Folders that hold other people's code or generated files, by name.
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "bower_components",
+    "jspm_packages",
+    "vendor",
+    "third_party",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "bin",
+    "obj",
+    "coverage",
+    "venv",
+    "env",
+    "site-packages",
+    "__pycache__",
+    "eggs",
+    "wheels",
+    "Pods",
+    "Carthage",
+    "DerivedData",
+    "deps",
+    "_build",
+    "elm-stuff",
+    "tmp",
+    "temp",
+    "cache",
+    "logs",
+];
+
+/// A folder that marks itself as an environment or a cache.
+fn generated(dir: &Path) -> bool {
+    ["pyvenv.cfg", "CACHEDIR.TAG", ".package-lock.json"]
+        .iter()
+        .any(|f| dir.join(f).is_file())
+}
+
+fn scan_kind(dir: &Path) -> String {
+    // (kind, is a language) -> files that count for it
+    let mut counts: Vec<(&'static str, bool, usize)> = Vec::new();
+    let mut add = |k: &'static str, lang: bool, n: usize| match counts.iter_mut().find(|c| c.0 == k)
+    {
+        Some(c) => c.2 += n,
+        None => counts.push((k, lang, n)),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    let walker = ignore::WalkBuilder::new(dir)
+        .max_depth(Some(KIND_MAX_DEPTH))
+        .follow_links(false)
+        .require_git(false)
+        .filter_entry(|e| {
+            !e.file_type().is_some_and(|t| t.is_dir())
+                || e.depth() == 0
+                || !(SKIP_DIRS.contains(&e.file_name().to_str().unwrap_or(""))
+                    || generated(e.path()))
+        })
+        .build();
+    for (i, e) in walker.flatten().enumerate() {
+        if i >= KIND_MAX_ENTRIES || std::time::Instant::now() > deadline {
             break;
         }
+        if !e.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = e.file_name().to_str().unwrap_or("");
+        // Manifests weigh more than one source file.
+        let marker = match name {
+            "Cargo.toml" => Some("rust"),
+            "go.mod" => Some("go"),
+            "pyproject.toml" | "requirements.txt" | "setup.py" | "Pipfile" => Some("python"),
+            "package.json" => Some("js"),
+            "tsconfig.json" => Some("ts"),
+            "pom.xml" | "build.gradle" => Some("java"),
+            "build.gradle.kts" => Some("kotlin"),
+            "Gemfile" => Some("ruby"),
+            "composer.json" => Some("php"),
+            "mix.exs" => Some("elixir"),
+            "pubspec.yaml" => Some("dart"),
+            "Package.swift" => Some("swift"),
+            _ => None,
+        };
+        if let Some(k) = marker {
+            add(k, true, 5);
+            continue;
+        }
+        let tool = match name {
+            "Dockerfile"
+            | "compose.yaml"
+            | "compose.yml"
+            | "docker-compose.yml"
+            | "docker-compose.yaml" => Some("docker"),
+            "Makefile" | "makefile" | "GNUmakefile" => Some("make"),
+            "CMakeLists.txt" => Some("cmake"),
+            _ if name.starts_with("Dockerfile.") || name.ends_with(".Dockerfile") => Some("docker"),
+            _ => None,
+        };
+        if let Some(k) = tool {
+            add(k, false, 1);
+            continue;
+        }
+        let ext = name.rsplit_once('.').map_or("", |(_, x)| x);
+        let lang = match ext {
+            "rs" => "rust",
+            "py" => "python",
+            "ts" | "tsx" | "mts" | "cts" => "ts",
+            "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" => "js",
+            "go" => "go",
+            "java" => "java",
+            "kt" | "kts" => "kotlin",
+            "rb" => "ruby",
+            "php" => "php",
+            "swift" => "swift",
+            "dart" => "dart",
+            "ex" | "exs" => "elixir",
+            "c" | "h" => "c",
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" => "c++",
+            "cs" => "c#",
+            "scala" => "scala",
+            "lua" => "lua",
+            "sh" | "bash" => "shell",
+            _ => continue,
+        };
+        add(lang, true, 1);
     }
-    out.join(",")
+    // TypeScript projects carry package.json too: count it once, as ts.
+    if let (Some(ts), Some(js)) = (
+        counts.iter().position(|c| c.0 == "ts"),
+        counts.iter().position(|c| c.0 == "js"),
+    ) {
+        if counts[ts].2 >= counts[js].2.saturating_sub(5) {
+            let n = counts[js].2;
+            counts[ts].2 += n.min(5);
+            counts[js].2 = n.saturating_sub(5);
+        }
+    }
+    // A language shows when it has a manifest or a few files; shell scripts
+    // only when nothing else is there.
+    let has_main = counts.iter().any(|c| c.1 && c.0 != "shell" && c.2 >= 3);
+    counts.retain(|c| !c.1 || (c.2 >= 3 && !(c.0 == "shell" && has_main)));
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(b.0)));
+    counts
+        .iter()
+        .take(KIND_MAX_SHOWN)
+        .map(|c| c.0)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kind_looks_deeper_and_skips_dependencies() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let w = |p: &str| {
+            let p = d.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        };
+        for f in [
+            "Makefile",
+            "deploy/Dockerfile",
+            "services/api/pyproject.toml",
+            "services/api/app/main.py",
+            "services/api/app/db.py",
+            "tools/agent/Cargo.toml",
+            "tools/agent/src/main.rs",
+            "web/package.json",
+            "web/tsconfig.json",
+            "web/src/a.ts",
+            "web/src/b.tsx",
+        ] {
+            w(f);
+        }
+        for i in 0..50 {
+            w(&format!("web/node_modules/dep/f{i}.js"));
+            w(&format!("tools/agent/target/debug/f{i}.rs"));
+            w(&format!("myenv/lib/f{i}.go"));
+            w(&format!(".git/objects/f{i}.c"));
+        }
+        w("myenv/pyvenv.cfg");
+        let k = scan_kind(d);
+        assert_eq!(k, "ts,python,rust,docker,make", "{k}");
+    }
 
     fn config(toml_ws: &str, data: &Path) -> Config {
         let mut c: Config = toml::from_str(&format!(

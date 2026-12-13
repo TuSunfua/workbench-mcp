@@ -16,7 +16,7 @@ Who may receive an authorization code:
 
 You still approve every connection. A client's name is self-asserted, and any program on the agent's computer can listen on a `localhost` port, so the page warns you: only approve a connection you just started.
 
-To change what a connector may see: `workbench-mcp connectors revoke <id>`, then connect again and tick other workspaces.
+To change what a connector may see: `workbench-mcp connectors <id> workspace add|remove|set <name>…`. It applies at once, without a new login.
 
 ## One workspace per session
 
@@ -142,6 +142,6 @@ Safety:
 - **No secrets:** length caps, control characters stripped, secret-looking strings redacted; file contents and command arguments are never stored.
 - **Private storage:** `data_dir/memory/<hash>.json`, mode 0600 in a 0700 folder, named by hash, inside the data dir that file tools cannot reach.
 - **Bounded:** at most 50 sessions per book; sessions untouched for 90 days are removed (`[memory]`).
-- **Under your control:** `workbench-mcp memory list|show|clear` (works while the server runs); the agent can delete with `action="forget"`. `connectors revoke` does not clear memory.
+- **Under your control:** `workbench-mcp memory list|show|clear` (works while the server runs); the agent can delete with `action="forget"`. Signing a connector out does not clear memory.
 - Notes are text written by the agent, which is reminded to verify the code before trusting them. An agent hit by prompt injection could write misleading notes for its own later sessions; check `memory show` if something looks off.
 - It works in `read_only` mode, since it only writes to the server's data dir. Disable with `[memory] enabled = false`.

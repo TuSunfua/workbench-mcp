@@ -409,7 +409,7 @@ fn picked(c: &ToolCtx) -> String {
         let t = crate::util::now_secs().saturating_sub(RECENT_CHANGES_SECS);
         (t, "in the last 14 days (UTC)")
     };
-    let lines = w.changes_text(|ch| ch.at > since, MAX_CHANGE_LINES);
+    let lines = w.changes_text(|ch| ch.at >= since, MAX_CHANGE_LINES);
     if !lines.is_empty() {
         s.push_str(&format!("\nProject changes {head}:\n{lines}"));
     }
