@@ -1,11 +1,4 @@
-//! `file_op`: move/rename, copy, delete and mkdir, for files and directories.
-//!
-//! Every path passes the guard (roots, deny list) on both sides, and so does
-//! every entry inside a directory that is moved, copied or deleted: a tree
-//! holding a hidden secret or `.git` internals is refused as a whole. Nothing
-//! existing is replaced unless `overwrite` (files only). Moves are one
-//! rename(2); a directory copy is built aside and renamed into place; a
-//! directory delete is renamed aside first, so each change appears at once.
+//! `file_op`: move, copy, delete and mkdir.
 
 use std::path::{Path, PathBuf};
 
@@ -74,7 +67,6 @@ fn scan(app: &AppState, root: &Path) -> Result<Tree, ToolError> {
         bytes: 0,
         links: 0,
     };
-    // Every entry, ignore files and hidden ones included.
     let walker = WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
@@ -201,7 +193,6 @@ fn move_path(app: &AppState, path: &str, to: &str, overwrite: bool) -> ToolResul
         human_size(meta.len())
     };
     let res = if overwrite {
-        // Files only (checked above): replace in one step.
         std::fs::rename(&src.abs, &dst.abs)
     } else {
         rename_noreplace(&src.abs, &dst.abs)
@@ -261,7 +252,6 @@ fn copy(app: &AppState, path: &str, to: &str, overwrite: bool) -> ToolResult {
             human_size(budget)
         )));
     }
-    // Build the copy aside, then rename it into place in one step.
     let aside = sibling(&dst.abs, "wbcopy");
     let built = copy_tree(&src.abs, &aside).and_then(|()| {
         rename_noreplace(&aside, &dst.abs).map_err(|e| match e.kind() {

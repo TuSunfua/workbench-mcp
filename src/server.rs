@@ -275,8 +275,6 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
         )
             .into_response();
     };
-    // Every request, body upload included, has a deadline. A cancelled
-    // command is cleaned up by its process-group guard.
     let deadline = Duration::from_secs(app.cfg.limits.max_command_timeout_secs + 60);
     let mut resp = match tokio::time::timeout(deadline, next.run(req)).await {
         Ok(r) => r,
@@ -287,9 +285,6 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    // Not "no-referrer": with it, browsers send `Origin: null` on the approval
-    // form's POST, which the origin check (rightly) refuses. "same-origin"
-    // still sends nothing to other sites, e.g. the redirect back to the client.
     h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
     h.entry(header::CACHE_CONTROL)

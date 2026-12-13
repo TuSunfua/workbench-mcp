@@ -1,6 +1,4 @@
-//! Owner credentials in `data_dir/auth.toml` (mode 0600): an Argon2id password
-//! hash and an optional TOTP secret. They never leave the machine and are only
-//! ever typed into this server's own consent page.
+//! Owner credentials in `data_dir/auth.toml`: Argon2id hash and TOTP secret.
 
 use std::path::Path;
 use std::sync::Mutex;

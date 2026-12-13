@@ -1,12 +1,4 @@
-//! `apply_patch`: apply a multi-file unified diff atomically, and `hash_files`.
-//!
-//! Why a diff: an agent that edits in its own sandbox (where it can build and
-//! test) only needs to send what changed. A diff is a fraction of the tokens
-//! of whole-file writes, and its context lines double as a conflict check:
-//! if the owner changed those lines meanwhile, the hunk no longer matches and
-//! nothing is written. `expect_sha256` adds an exact check per file.
-//! Renames (`rename from`/`rename to`, as `git diff -M` writes them) cost a
-//! few lines instead of a delete plus a full re-add.
+//! `apply_patch` (atomic multi-file unified diff) and `hash_files`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -30,8 +22,6 @@ pub fn sha_matches(data: &[u8], expect: &str) -> bool {
     let e = expect.trim().to_lowercase();
     e.len() >= 8 && crate::util::sha256_hex(data, 32).starts_with(&e)
 }
-
-// ---------------------------------------------------------------- parsing
 
 #[derive(Debug, Default)]
 pub struct Hunk {
@@ -220,7 +210,6 @@ pub fn parse(patch: &str) -> Result<Vec<FilePatch>, String> {
             }
             // "\ No newline at end of file" markers right after the hunk body.
             while i < lines.len() && lines[i].starts_with('\\') {
-                // Applies to the line before it.
                 let prev = h.lines.last().map_or(' ', |x| x.0);
                 match prev {
                     '-' => h.old_no_eol = true,
@@ -253,8 +242,6 @@ pub fn parse(patch: &str) -> Result<Vec<FilePatch>, String> {
     }
     Ok(files)
 }
-
-// ---------------------------------------------------------------- applying
 
 struct Text {
     lines: Vec<String>,
@@ -396,8 +383,6 @@ fn apply_hunks(
     Ok((join(&t), added, removed))
 }
 
-// ---------------------------------------------------------------- tools
-
 #[derive(Deserialize)]
 pub struct PatchArgs {
     patch: String,
@@ -455,7 +440,6 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
     };
     let max = app.cfg.limits.max_write_bytes;
     let mut plan: Vec<Planned> = vec![];
-    // Every path the patch touches (both sides of a rename), once.
     let mut seen: Vec<String> = vec![];
     for f in &files {
         if f.rename {
@@ -606,7 +590,6 @@ pub fn apply_patch(app: &AppState, a: PatchArgs) -> ToolResult {
         return Ok(out);
     }
 
-    // Write everything; on any failure undo what was already written.
     let mut done: Vec<&Planned> = vec![];
     for p in &plan {
         let res = match &p.op {
@@ -733,9 +716,7 @@ fn plan_rename(
     })
 }
 
-/// Move `from` to `p.abs` without replacing anything. A pure rename is one
-/// rename(2) (same inode, mode and timestamps); across filesystems, or with
-/// changed content, the new file is written and the old one removed.
+/// Move `from` to `p.abs` without replacing anything; one rename(2) when the content is unchanged.
 fn rename(app: &AppState, p: &Planned, from: &Path, changed: bool) -> Result<(), ToolError> {
     let meta = p.old.as_ref().map(|o| &o.1);
     if changed {

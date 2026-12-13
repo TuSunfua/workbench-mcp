@@ -1,8 +1,4 @@
-//! MCP over Streamable HTTP: every POST /mcp carries JSON-RPC and gets a plain
-//! `application/json` reply (no SSE). `initialize` hands out an
-//! `Mcp-Session-Id`, bound to the OAuth client, so the server can group a
-//! connection's tool calls into one remembered session (see `memory`). Requests
-//! without one still work.
+//! MCP over Streamable HTTP: JSON-RPC in, `application/json` out.
 
 use std::time::Instant;
 

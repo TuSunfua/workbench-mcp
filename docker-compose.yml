@@ -1,4 +1,4 @@
-# docker compose up -d   (see README "Docker")
+# docker compose up -d   (see docs/installation.md)
 # cloudflared shares the server's network namespace, so the server can stay on
 # 127.0.0.1 and no port is published on the host.
 services:

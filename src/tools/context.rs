@@ -1,17 +1,4 @@
-//! `agent_context`: read-only access to the owner's agent instruction files so
-//! a remote agent codes the way the owner has taught it. Which files depends on
-//! the agent: a profile per agent (claude: ~/.claude + CLAUDE.md, codex:
-//! ~/.codex + AGENTS.md, gemini: GEMINI.md, cursor/copilot/windsurf: their
-//! rules files). The profile is picked from the connecting OAuth client or
-//! passed explicitly.
-//!
-//! Token budget: memory files and rules are returned in full (within
-//! `max_output_chars`); skills, agents, commands and imports are only listed
-//! with their one-line description and loaded on demand with `file=`.
-//!
-//! Safety: only `.md` files matching the configured globs are ever returned,
-//! secret-looking strings are redacted, files inside workspaces still go
-//! through the normal path guard, and nothing here can write.
+//! `agent_context`: the agent's own instruction files, read-only.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -278,7 +265,6 @@ impl<'a> Ctx<'a> {
                 .map(Path::to_path_buf)
                 .unwrap_or(root.clone())
         };
-        // Directories from the root down to the target.
         let mut chain = vec![root.clone()];
         if let Ok(rel) = target.strip_prefix(&root) {
             let mut cur = root.clone();
@@ -522,7 +508,6 @@ pub fn agent_context(app: &AppState, a: ContextArgs, client_id: &str) -> ToolRes
     }
     let mut entries = vec![];
     ctx.user_entries(&mut entries);
-    // Every root's project files when no dir is given and there are several.
     for r in super::Scope::new(app, a.path.as_deref().unwrap_or("."))?.0 {
         ctx.project_entries(r, &mut entries)?;
     }
@@ -601,7 +586,6 @@ fn load_one(ctx: &Ctx, f: &str) -> ToolResult {
     } else if f.starts_with('/') {
         PathBuf::from(f)
     } else {
-        // Workspace-relative or @root/path: let the guard resolve it.
         ctx.app.guard.resolve(f, Intent::Existing)?.abs
     };
     let Some((label, abs, size)) = ctx.allowed(&p) else {

@@ -1,18 +1,4 @@
-//! Session memory: short notes each connected agent keeps about its own past
-//! sessions, so a new conversation can pick up where the last one stopped.
-//!
-//! Design goals:
-//! - **Isolated**: the book is chosen by the server from the OAuth token (per
-//!   client, or per agent profile if configured), never by the agent.
-//! - **Small**: a session is a title, a short summary, open items and file
-//!   paths. No transcripts, no file contents. Recall is one line per session.
-//! - **Safe**: text is length-capped, control characters stripped and secrets
-//!   redacted before it is stored; files are 0600 in a 0700 directory; old
-//!   sessions are pruned. The owner can list and clear books from the CLI.
-//!
-//! There is no in-memory cache: every change reads, edits and atomically
-//! rewrites the book file under one lock, so `workbench-mcp memory clear`
-//! works while the server runs.
+//! Per-connector session memory. See docs/architecture.md.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -576,7 +562,6 @@ mod tests {
             &["src/b.rs".into()],
             Some("cargo test"),
         );
-        // read-only call in a new connection starts nothing
         m.record("k", "Claude", Some("s2"), &[], None);
         let b = m.book("k");
         assert_eq!(b.sessions.len(), 1);
@@ -603,7 +588,6 @@ mod tests {
         let b = m.book("k");
         assert_eq!(b.sessions.len(), 2, "pruned to max_sessions");
         assert!(b.sessions.iter().all(|s| s.id != 1));
-        // other books are separate
         assert!(m.book("other").sessions.is_empty());
         assert!(m
             .save(

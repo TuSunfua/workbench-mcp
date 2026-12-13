@@ -273,11 +273,8 @@ fn glob_matcher(g: &str) -> Result<globset::GlobMatcher, ToolError> {
         .map_err(|e| ToolError::msg(format!("bad glob: {e}")))
 }
 
-/// Optional file filter for search and outline: matches the path under
-/// `root` or the bare file name.
-/// What a listing or search covers: `path`, or every root when `path` is
-/// "." and there are several, so no root is favoured. A root inside another
-/// is covered by the outer one.
+/// File filter for search and outline: matches the relative path or the file name.
+/// What a listing or search covers: `path`, or every root when `path` is ".".
 pub(crate) struct Scope(pub Vec<Resolved>);
 
 impl Scope {
@@ -401,7 +398,6 @@ pub async fn call(
             let name2 = name.to_string();
             let cid = client_id.to_string();
             let sid2 = sid.map(String::from);
-            // Backpressure: at most max_concurrent_tools file tools at once.
             match app.tool_sem.acquire().await {
                 Ok(_permit) => tokio::task::spawn_blocking(move || {
                     sync_call(&app2, &name2, args, &cid, sid2.as_deref())

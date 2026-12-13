@@ -1,5 +1,4 @@
-//! Configuration file (TOML). Nothing secret lives here: the owner password hash
-//! and TOTP secret are in `auth.toml` inside `data_dir` (mode 0600).
+//! TOML configuration. Secrets live in `auth.toml`, not here.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -58,65 +57,34 @@ pub struct ServerConfig {
     pub allowed_origins: Vec<String>,
 }
 
-/// Every throughput knob in one place. Defaults are sized for a developer
-/// workstation: generous enough that an agent rarely pages, retries or gets
-/// refused, while the hard caps (memory, disk, time) still stop a runaway.
-/// Fields marked "0 = auto" are sized from the machine's CPUs and RAM at
-/// startup (see [`Machine`]); `workbench-mcp check` prints the result.
+/// Throughput and resource limits; `0` means sized from the machine. See docs/configuration.md.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
     /// Cap on the text returned by one tool call (characters, ~4 per token).
     pub max_output_chars: usize,
-    /// Lines `read_file` returns when the agent gives no limit.
     pub default_read_lines: usize,
     pub max_read_lines: usize,
-    /// Files bigger than this are not read or searched.
     pub max_file_bytes: u64,
     pub max_write_bytes: usize,
     /// Must be well above `max_write_bytes`: JSON escaping can double a file.
     pub request_body_bytes: usize,
-    /// Tool calls per minute across all clients (0 = no limit).
     pub tool_calls_per_minute: u32,
     pub command_timeout_secs: u64,
     pub max_command_timeout_secs: u64,
-    /// How long one call waits for a command before it returns what it has
-    /// and the command carries on in the background (`read_output` follows
-    /// up). Keep it under your proxy's response limit (Cloudflare: 100 s)
-    /// and the client's request timeout (often 60 s).
+    /// Keep under the proxy's response limit (Cloudflare: 100 s).
     pub command_wait_secs: u64,
-    /// Commands running at once (0 = auto: one per CPU, 4-16). More wait
-    /// up to a minute for a free slot instead of failing.
     pub max_concurrent_commands: usize,
-    /// Per-stream capture cap for command output kept in memory.
     pub capture_bytes: usize,
-    /// How many full command outputs are kept for `read_output`.
     pub output_store_entries: usize,
-    /// Total bytes those stored outputs may use, oldest dropped first
-    /// (0 = auto: RAM/128, 64-256 MiB). The hard memory cap for outputs.
     pub output_store_bytes: usize,
-    /// File tools (read, search, list, patch…) running at once; more wait
-    /// (0 = auto: 4 per CPU, 16-64).
     pub max_concurrent_tools: usize,
-    /// HTTP requests handled at once; more wait up to 10 s, then get 503
-    /// (0 = auto: twice the tool and command slots, plus 16).
     pub max_inflight_requests: usize,
-    /// Async worker threads (0 = auto: one per CPU, 2-8). File tools and
-    /// commands do not use these, so few are needed.
     pub runtime_threads: usize,
-    /// Wall-clock budget for one directory walk (search, list_dir).
     pub walk_budget_secs: u64,
-    /// Bytes one search may read before it stops, in MiB.
     pub search_scan_mb: u64,
-    /// Scheduling priority of commands (`nice`, 0-19). It only matters when
-    /// the CPU is contended: an idle machine still gives a build every core,
-    /// while a busy one keeps your desktop and the server responsive.
     pub command_nice: i32,
-    /// Address-space limit per command process in MiB (`RLIMIT_AS`, 0 = off).
-    /// Off by default: compilers and JIT runtimes reserve far more virtual
-    /// memory than they use.
     pub command_max_memory_mb: u64,
-    /// Largest file a command may write, in MiB (`RLIMIT_FSIZE`, 0 = off).
     pub command_max_file_mb: u64,
 }
 
@@ -305,8 +273,7 @@ pub struct CommandRule {
     /// Arguments refused anywhere in the argv. `--foo` also blocks `--foo=...`.
     #[serde(default)]
     pub deny_args: Vec<String>,
-    /// Short options that take a value (`-m`): in a bundle like `-mnew` the
-    /// rest is that value, so it is not checked against `deny_args`.
+    /// Short options that take a value, so `-mnew` reads as `-m new`.
     #[serde(default)]
     pub value_flags: Vec<String>,
     /// Allowed in `read_only` mode too.
@@ -325,14 +292,9 @@ pub struct CommandRule {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct OAuthConfig {
-    /// Exact redirect URIs for hosted agents (web apps). Only these and, if
-    /// enabled, loopback URIs can receive an authorization code, so only the
-    /// apps you list here can ever finish connecting.
+    /// Only these (and loopback, if allowed) can receive an authorization code.
     pub allowed_redirect_uris: Vec<String>,
-    /// Allow `http://localhost:<any port>/...` and `http://127.0.0.1:<any>/...`
-    /// redirects, used by CLI/IDE agents (Claude Code, Codex, Gemini CLI,
-    /// Cursor, VS Code). Any program on that computer can claim such a port,
-    /// so the consent page warns before you approve one.
+    /// `http://localhost:<port>` redirects for CLI and IDE agents.
     pub allow_loopback_redirects: bool,
     pub access_token_ttl_secs: u64,
     pub refresh_token_ttl_secs: u64,
@@ -356,9 +318,7 @@ impl Default for OAuthConfig {
     }
 }
 
-/// Read-only access to the owner's agent instruction files (CLAUDE.md,
-/// AGENTS.md, GEMINI.md, Cursor/Copilot rules, skills, memory...) through the
-/// `agent_context` tool. Each agent has a profile saying which files it reads.
+/// Profiles of agent instruction files served by `agent_context`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ContextConfig {
@@ -367,9 +327,7 @@ pub struct ContextConfig {
     pub max_file_bytes: u64,
     /// Profile used when the connected agent matches no profile.
     pub default_profile: String,
-    /// Your profiles. A built-in profile with the same name is replaced;
-    /// the other built-ins (claude, codex, gemini, cursor, copilot, windsurf,
-    /// generic) stay available.
+    /// Replaces a built-in profile of the same name.
     pub profiles: BTreeMap<String, ContextProfile>,
 }
 
@@ -736,7 +694,6 @@ impl Config {
 
     /// Issuer / public origin without trailing slash.
     pub fn public_origin(&self) -> String {
-        // Browsers send the origin lowercased and without a default port.
         match url::Url::parse(&self.server.public_url) {
             Ok(u) => u.origin().ascii_serialization(),
             Err(_) => self.server.public_url.trim_end_matches('/').to_string(),
@@ -750,7 +707,6 @@ impl Config {
 
 /// A starter config written by `init`.
 pub fn starter_config(public_url: &str, data_dir: &Path, roots: &[PathBuf]) -> String {
-    // TOML-quoted, so any path or URL stays one valid string.
     let q = |v: &str| toml::Value::String(v.into()).to_string();
     let mut s = String::new();
     let _ = write!(s,
@@ -767,7 +723,6 @@ pub fn starter_config(public_url: &str, data_dir: &Path, roots: &[PathBuf]) -> S
             || format!("root{i}"),
             |n| n.to_string_lossy().replace('/', ""),
         );
-        // Two folders with the same name (~/a/api, ~/b/api) get api, api2.
         let name = (1..)
             .map(|k| {
                 if k == 1 {
@@ -794,7 +749,7 @@ pub const DEFAULT_COMMANDS_TOML: &str = r#"# ---- Command allowlist ------------
 # Commands run WITHOUT a shell, with a clean environment, inside a workspace root.
 # WARNING: build tools (cargo, npm, make, python...) execute project code. Only
 # enable them for repos you trust, ideally with the server running as a
-# dedicated user or in Docker (see README "Threat model").
+# dedicated user or in Docker (see docs/security.md).
 
 # Global git options (-c, -C, --git-dir, --work-tree…) only work before the
 # subcommand, and the subcommand must come first, so they cannot be passed.
@@ -878,7 +833,6 @@ mod tests {
             (16, 64, 8)
         );
         assert_eq!(b.output_store_bytes, 256 * MIB);
-        // An explicit value is kept.
         let mut c = Limits {
             max_concurrent_commands: 2,
             ..Limits::default()

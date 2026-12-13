@@ -8,9 +8,7 @@ use base64::Engine;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
-/// Lock a mutex, recovering the data if a panicking thread poisoned it. Every
-/// critical section here leaves the data consistent, so one panicking request
-/// must not take the whole server down with it.
+/// Lock a mutex, recovering from poisoning: one panicking request must not stop the server.
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }

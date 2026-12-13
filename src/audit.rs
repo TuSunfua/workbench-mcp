@@ -1,6 +1,4 @@
-//! Append-only JSON-lines audit log in `data_dir/audit.log` (rotated at 10 MiB).
-//! It records who called which tool on which path/command and the outcome,
-//! never file contents or tokens.
+//! Append-only JSON-lines audit log, rotated at 10 MiB.
 
 use std::io::Write;
 use std::path::PathBuf;

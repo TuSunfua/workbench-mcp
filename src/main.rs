@@ -36,7 +36,7 @@ enum Cmd {
         #[command(flatten)]
         login: LoginArgs,
     },
-    /// Run the server (in the foreground; see the README to run it as a service).
+    /// Run the server (in the foreground; see docs/installation.md to run it as a service).
     Serve,
     /// Check the config and print the URL, workspaces, commands and limits.
     Check,
@@ -141,7 +141,6 @@ fn main() -> Result<()> {
             let cfg = Config::load(&config_path)?;
             let dd = &cfg.server.data_dir;
             util::write_private_atomic(&server::revoke_file(dd), b"1")?;
-            // Also clear the persisted state directly, for when the server is stopped.
             let store =
                 workbench_mcp::oauth::store::Store::open(Some(dd.join("state.json")), 1, 1, 1000)?;
             store.revoke_all();

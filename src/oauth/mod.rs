@@ -1,10 +1,4 @@
-//! Built-in single-owner OAuth 2.1 authorization server, shaped for claude.ai
-//! custom connectors: RFC 9728 protected-resource metadata, RFC 8414 AS metadata,
-//! RFC 7591 dynamic client registration (public clients, redirect URI allowlist),
-//! authorization code + mandatory S256 PKCE, rotating refresh tokens.
-//!
-//! The owner approves each connection on a consent page by typing their local
-//! password (+ TOTP code). Nothing secret ever passes through the chat.
+//! Single-owner OAuth 2.1 authorization server. See docs/security.md.
 
 pub mod secrets;
 pub mod store;
@@ -133,9 +127,7 @@ fn valid_challenge(c: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Client ID Metadata Document clients (the `client_id` is an https URL, e.g.
-/// Claude Code's). We never fetch the document: what protects the code is the
-/// redirect URI, which must be in the allowlist (or loopback, if enabled).
+/// CIMD clients (https `client_id`). The document is never fetched; the redirect URI decides.
 fn cimd_client(app: &App, client_id: &str, redirect_uri: &str) -> Result<(), &'static str> {
     let u = url::Url::parse(client_id).map_err(|_| "client_id is not a valid URL")?;
     if u.scheme() != "https" || u.host_str().is_none() || u.fragment().is_some() {

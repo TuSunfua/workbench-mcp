@@ -1,7 +1,4 @@
-//! `outline`: the symbols of source files (functions, types, impls,
-//! headings…) with line numbers, so an agent reads only the range it needs
-//! instead of whole files. Line-based patterns: fast, no parser per language,
-//! and good enough to navigate; `search` covers the rest.
+//! `outline`: line-based symbol listing with line numbers.
 
 use std::fmt::Write as _;
 use std::path::Path;

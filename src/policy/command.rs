@@ -1,5 +1,4 @@
-//! Command allowlist. A command runs only if some rule matches its program,
-//! its first argument (subcommand) and contains none of the rule's denied args.
+//! Command allowlist: program, subcommand and denied arguments.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -148,12 +147,7 @@ impl CommandPolicy {
     }
 }
 
-/// Is `arg` one of the denied options, in any spelling the program accepts?
-/// Git (like most parse-options programs) takes unambiguous abbreviations of
-/// long options (`--no-veri`), `--opt=value`, attached short values (`-cX`)
-/// and bundled short flags (`-qan`), so all of those count as a match. A
-/// bundle ends at a non-letter or at one of `value_flags` (`-mnew` is
-/// `-m new` when `-m` takes a value).
+/// Is `arg` a denied option in any spelling git accepts (abbreviated, `=value`, bundled)?
 fn denied(deny: &[String], value_flags: &[String], arg: &str) -> bool {
     deny.iter().any(|d| {
         if let Some(name) = d.strip_prefix("--") {

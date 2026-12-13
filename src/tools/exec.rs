@@ -1,14 +1,4 @@
-//! `run_command` and `read_output`.
-//!
-//! Commands run without a shell, from an allowlist, with a clean environment,
-//! stdin closed, in their own process group (killed as a group when they end,
-//! time out or are stopped), with captured output capped in memory.
-//!
-//! Each command is a job that runs on its own task: the call waits for it up
-//! to `limits.command_wait_secs` (under the ~100 s a proxy such as Cloudflare
-//! allows a response), then returns what it has. A longer command keeps
-//! running, even if the connection drops, and `read_output` waits for it,
-//! pages its output or stops it. Long output is shown as head + tail.
+//! `run_command` and `read_output`. See docs/architecture.md.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -186,9 +176,7 @@ fn kill_group(pgid: i32) {
     }
 }
 
-/// Owns a command's process group: killing it (explicitly, or on drop) ends
-/// the child and every grandchild. Declared after the `Child`, so it drops
-/// first, while the leader is not yet reaped and the group id cannot be reused.
+/// Kills the command's process group on drop; drops before the `Child`, so the id is not reused.
 struct GroupGuard {
     pgid: Option<i32>,
     app: App,
@@ -309,7 +297,6 @@ pub async fn run_command(app: &App, a: RunArgs) -> ToolResult {
     let wait = wait_for(app, a.wait_secs);
 
     // Wait for a slot rather than fail: a refusal costs the agent a retry.
-    // The slot is held by the job until the command ends.
     let Ok(Ok(permit)) =
         tokio::time::timeout(COMMAND_QUEUE_WAIT, Arc::clone(&app.cmd_sem).acquire_owned()).await
     else {
@@ -381,10 +368,7 @@ pub async fn run_command(app: &App, a: RunArgs) -> ToolResult {
     render(app, &job)
 }
 
-/// Run a job to its end: exit, timeout, `stop`, or the owner's kill switch.
-/// The child leads its own process group: killing the group also ends
-/// grandchildren (a forked server, a stray watcher), after a normal exit too,
-/// so nothing the agent started outlives its command.
+/// Run a job to its end (exit, timeout, stop or lock), then kill its whole process group.
 async fn drive(
     app: App,
     mut child: tokio::process::Child,
@@ -461,7 +445,6 @@ fn render(app: &App, job: &Job) -> ToolResult {
             lock(&job.err).total
         );
     }
-    // While it runs, a short view is enough: the full text comes at the end.
     let room = if end.is_some() {
         lim.max_output_chars
     } else {

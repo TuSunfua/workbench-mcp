@@ -1,5 +1,4 @@
 //! File tools: list_dir, read_file, find_files, edit_file, write_file.
-//! All outputs are compact plain text designed to spend few tokens.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Seek};
@@ -132,8 +131,6 @@ pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
         .limit
         .unwrap_or(lim.default_read_lines)
         .clamp(1, lim.max_read_lines);
-    // Files up to max_file_bytes are read once (lines + hash); larger ones are
-    // streamed and get no hash.
     let small = meta.len() <= lim.max_file_bytes;
     let data = if small {
         let mut d = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
@@ -181,7 +178,6 @@ pub fn read_file(app: &AppState, a: ReadArgs) -> ToolResult {
         }
         if line_no >= offset + limit || body.len() >= budget {
             more = true;
-            // Count the rest only for reasonably sized files.
             if !small || bytes_read > lim.max_file_bytes {
                 break;
             }
@@ -492,9 +488,7 @@ pub(crate) fn make_parent(guard: &PathGuard, abs: &Path) -> Result<(), ToolError
     Ok(())
 }
 
-/// Write a new file that must not exist: written to a temp file, then
-/// hard-linked into place, which fails instead of replacing a file that
-/// appeared meanwhile.
+/// Create a file that must not exist: temp file, then hard link (fails if it appeared meanwhile).
 pub(crate) fn create_new(
     guard: &PathGuard,
     abs: &Path,
@@ -513,9 +507,7 @@ pub(crate) fn create_new(
     })
 }
 
-/// rename(2) that fails with `AlreadyExists` instead of replacing `to`
-/// (renameat2 RENAME_NOREPLACE; for files, a link-then-unlink fallback on
-/// filesystems without it).
+/// rename(2) that never replaces `to` (RENAME_NOREPLACE, link+unlink fallback for files).
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;

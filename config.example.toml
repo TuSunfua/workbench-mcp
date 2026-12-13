@@ -110,7 +110,7 @@ recall_chars = 1800  # size of the default recall list
 # plus what you list), stdin closed, its own process group, a timeout, and
 # output caps. Arguments that look like paths must stay inside a workspace.
 # WARNING: build tools (cargo, npm, make, python, go test…) run project code
-# with your user's rights. See README "Threat model".
+# with your user's rights. See docs/security.md.
 
 # Global git options (-c, -C, --git-dir, --work-tree…) only work before the
 # subcommand, and the subcommand must come first, so they cannot be passed.

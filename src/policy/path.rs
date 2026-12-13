@@ -1,17 +1,4 @@
-//! Confines every path to the configured workspace roots.
-//!
-//! Rules:
-//! * `@name/...` picks a root by name; absolute paths must already be inside
-//!   a root. No root is the default: with one root a relative path is under
-//!   it; with several, it goes to the one root where it exists (for a new
-//!   path, where its nearest parent exists), and is refused if that is not
-//!   exactly one.
-//! * `..` is resolved lexically, then the result is canonicalized (symlinks resolved)
-//!   and must still be inside a root. For paths that do not exist yet, the nearest
-//!   existing ancestor is canonicalized.
-//! * The deny globs are checked against both the requested and the resolved path,
-//!   so a symlink cannot be used to reach `.env` under another name.
-//! * The server's own data dir and config file are always off limits.
+//! Confines every path to the workspace roots. See docs/architecture.md.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -144,7 +131,6 @@ impl PathGuard {
                 PathError::Outside
             });
         }
-        // How much of the path exists under each root (all of it = exists).
         let depth = |p: &Path| {
             p.ancestors()
                 .position(|a| std::fs::symlink_metadata(a).is_ok())
@@ -183,7 +169,6 @@ impl PathGuard {
         };
         let lexical = normalize(&candidate).ok_or(PathError::Outside)?;
 
-        // Requested path must already look like it is inside a root.
         let (_, req_rel) = self.locate(&lexical).ok_or(PathError::Outside)?;
         if self.is_denied_rel(&req_rel) {
             return Err(PathError::Denied);
@@ -492,16 +477,13 @@ mod tests {
         std::fs::write(b.join("src/main.rs"), "").unwrap();
         std::fs::write(b.join("only.txt"), "").unwrap();
         let g = guard_roots(t.path(), &["ws", "b"]);
-        // Shown alike, with the root's name.
         let r = g.resolve("@ws/src/main.rs", Intent::Existing).unwrap();
         assert_eq!(r.display(&g), "@ws/src/main.rs");
         assert_eq!(g.display(1, Path::new("")), "@b");
-        // A relative path goes to the one root that has it.
         let r = g.resolve("only.txt", Intent::Existing).unwrap();
         assert_eq!(r.display(&g), "@b/only.txt");
         let r = g.resolve("docs/new.md", Intent::Create).unwrap();
         assert_eq!(r.display(&g), "@b/docs/new.md");
-        // In both, or new in neither: the agent must say which.
         for (p, i) in [
             ("src/main.rs", Intent::Existing),
             (".", Intent::Existing),

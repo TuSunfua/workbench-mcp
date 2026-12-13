@@ -1,6 +1,4 @@
-//! OAuth state: registered clients, refresh-token families and access tokens.
-//! Only SHA-256 hashes of tokens are kept, in memory and in `state.json` (0600),
-//! so a leaked state file does not leak usable tokens.
+//! OAuth clients, token families and access tokens; only token hashes are kept.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -324,7 +322,6 @@ impl Store {
         verifier: &str,
     ) -> Result<TokenResponse, GrantError> {
         let mut g = lock(&self.inner);
-        // Single use: removed whether or not the rest succeeds.
         let rec = g
             .codes
             .remove(&sha256_b64(code))
@@ -473,7 +470,6 @@ mod tests {
         let t = s
             .exchange_code(&code, &c.client_id, &c.redirect_uris[0], &verifier)
             .unwrap();
-        // code is single use
         assert!(s
             .exchange_code(&code, &c.client_id, &c.redirect_uris[0], &verifier)
             .is_err());

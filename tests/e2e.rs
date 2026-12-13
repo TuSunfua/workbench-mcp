@@ -179,7 +179,6 @@ async fn connect(e: &Env, step_offset: u64) -> (String, String, String) {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    // "no-referrer" would make browsers post the form with `Origin: null`.
     assert_eq!(h0["referrer-policy"], "same-origin");
     assert!(
         html.contains("Claude &lt;script&gt;"),
