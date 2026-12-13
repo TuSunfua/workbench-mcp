@@ -46,6 +46,8 @@ pub struct McpSession {
     client_id: String,
     seen: u64,
     workspace: Option<String>,
+    /// The workspace's change number this session has been told about.
+    rev: u64,
 }
 
 /// Bind or check a session id and return its picked workspace. `Err` when
@@ -75,6 +77,7 @@ fn touch_session(app: &App, sid: &str, client_id: &str) -> Result<Option<String>
             client_id: client_id.to_string(),
             seen: now,
             workspace: None,
+            rev: 0,
         },
     );
     Ok(None)
@@ -109,8 +112,20 @@ pub fn pick_workspace(c: &Caller, name: &str) -> Result<Arc<Workspace>, String> 
     let s = m.entry(sid.clone()).or_default();
     s.client_id.clone_from(&c.client_id);
     s.workspace = Some(name.to_string());
+    s.rev = w.rev;
     tracing::info!("{} works in {name}", c.client_id);
     Ok(Arc::clone(w))
+}
+
+/// When `ws` changed since this session last heard, the change number it
+/// had heard of; the session counts as told from now on.
+pub fn catch_up(app: &App, sid: &str, ws: &Workspace) -> Option<u64> {
+    let mut m = crate::util::lock(&app.mcp_sessions);
+    let s = m.get_mut(sid)?;
+    if s.workspace.as_deref() != Some(ws.name.as_str()) || s.rev >= ws.rev {
+        return None;
+    }
+    Some(std::mem::replace(&mut s.rev, ws.rev))
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {

@@ -46,6 +46,7 @@ Files it creates:
 | `~/.config/workbench-mcp/config.toml` | configuration, no secrets; every option is in [`config.example.toml`](../config.example.toml) |
 | `~/.local/share/workbench-mcp/auth.toml` | password hash and TOTP secret (mode 600) |
 | `~/.local/share/workbench-mcp/state.json` | OAuth clients and token hashes (a leaked file gives no usable token) |
+| `~/.local/share/workbench-mcp/projects.json` | each workspace's id and recent project changes (paths only) |
 | `~/.local/share/workbench-mcp/audit.log` | who called which tool on which path or command; no file contents or tokens |
 
 The default is `mode = "read_only"`. `workbench-mcp workspace <name> set --mode rw` lets agents edit files and run write commands (git add, commit…). Every workspace gets the standard git rules; to allow `cargo test`, `npm test` and the like, `workbench-mcp command add cargo -w <name> --sub test,build,check` ([commands](commands.md)) after reading the [threat model](security.md#threat-model).

@@ -103,7 +103,11 @@ impl AppState {
     ) -> anyhow::Result<App> {
         cfg.limits.resolve(crate::config::Machine::detect());
         let dd = cfg.server.data_dir.clone();
-        let workspaces = Workspaces::new(&cfg, config_path)?;
+        let workspaces = Workspaces::new(
+            &cfg,
+            config_path,
+            persist.then(|| dd.join("projects.json")).as_deref(),
+        )?;
         let o = &cfg.oauth;
         let store = Store::open(
             persist.then(|| dd.join("state.json")),
@@ -335,6 +339,16 @@ pub async fn serve(app: App) -> anyhow::Result<()> {
     }
     app.audit
         .log("start", json!({"bind": addr.to_string(), "workspaces": ws}));
+    // Config edits apply even when no agent is calling, so each one is seen
+    // on its own: a workspace removed and added back is a new one.
+    let watcher = Arc::clone(&app);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            watcher.workspaces.all();
+        }
+    });
     // On SIGTERM/Ctrl-C: kill every running command (its whole process
     // group), stop accepting, and give open requests 10 s to finish.
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();

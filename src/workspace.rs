@@ -1,10 +1,13 @@
 //! Workspaces, reloaded when the config file changes. See docs/architecture.md.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
 
 use crate::config::{effective_commands, Config, DenyConfig, Mode};
 use crate::policy::command::CommandPolicy;
@@ -21,14 +24,58 @@ pub struct Project {
 /// One workspace: what an agent session works in.
 pub struct Workspace {
     pub name: String,
+    /// Random, kept while the name stays; a workspace removed and added
+    /// again, or renamed, gets a new one, so old grants do not carry over.
+    pub id: String,
     pub description: Option<String>,
     pub mode: Mode,
     pub policy: CommandPolicy,
     pub projects: Vec<Project>,
     pub guard: PathGuard,
+    /// Recent project changes, oldest first.
+    pub changes: Vec<Change>,
+    /// Number of the last change ever recorded.
+    pub rev: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Added,
+    Removed,
+    /// Relative paths start somewhere else: `path` is the new base, `was` the old.
+    Base,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub n: u64,
+    pub at: u64,
+    pub kind: ChangeKind,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<PathBuf>,
+}
+
+/// What the server last saw of one workspace's projects.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct History {
+    #[serde(default)]
+    id: String,
+    projects: Vec<PathBuf>,
+    base: PathBuf,
+    rev: u64,
+    changes: Vec<Change>,
+}
+
+const MAX_CHANGES: usize = 20;
+
 impl Workspace {
+    /// What a connector's grant names: the workspace and its id.
+    pub fn key(&self) -> String {
+        format!("{}@{}", self.name, self.id)
+    }
+
     pub fn writable(&self) -> bool {
         self.mode == Mode::ReadWrite
     }
@@ -75,6 +122,32 @@ impl Workspace {
         }
         s
     }
+
+    /// The changes `keep` selects, newest last, at most `max` lines; empty
+    /// when there are none.
+    pub fn changes_text(&self, keep: impl Fn(&Change) -> bool, max: usize) -> String {
+        let list: Vec<&Change> = self.changes.iter().filter(|c| keep(c)).collect();
+        let mut s = String::new();
+        if list.len() > max {
+            let _ = writeln!(s, "  …{} earlier", list.len() - max);
+        }
+        for c in &list[list.len().saturating_sub(max)..] {
+            let t = crate::memory::fmt_time(c.at);
+            let _ = match c.kind {
+                ChangeKind::Added => {
+                    writeln!(s, "  {t} added {}/", self.guard.display_abs(&c.path))
+                }
+                ChangeKind::Removed => writeln!(s, "  {t} removed {}", c.path.display()),
+                ChangeKind::Base => writeln!(
+                    s,
+                    "  {t} relative paths now start at {} (was {})",
+                    c.path.display(),
+                    c.was.as_deref().unwrap_or(Path::new("?")).display()
+                ),
+            };
+        }
+        s
+    }
 }
 
 type Snapshot = Arc<Vec<Arc<Workspace>>>;
@@ -83,6 +156,106 @@ pub struct Workspaces {
     snap: RwLock<Snapshot>,
     protected: Vec<PathBuf>,
     source: Option<Source>,
+    history: Mutex<Histories>,
+}
+
+/// Project history of every workspace, kept in `file` when there is one.
+struct Histories {
+    file: Option<PathBuf>,
+    map: BTreeMap<String, History>,
+}
+
+impl Histories {
+    fn open(file: Option<&Path>) -> Self {
+        Self {
+            file: file.map(Path::to_path_buf),
+            map: BTreeMap::new(),
+        }
+    }
+
+    /// The file is read again each time, so `forget` from the CLI counts.
+    fn load(&mut self) {
+        if let Some(f) = &self.file {
+            self.map = std::fs::read_to_string(f)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+        }
+    }
+
+    /// Compare each workspace with what was seen last, record the
+    /// differences and hand each workspace its recent changes. A workspace
+    /// seen for the first time starts with no changes.
+    fn note(&mut self, all: &mut [Workspace]) {
+        self.load();
+        let now = crate::util::now_secs();
+        let mut next = BTreeMap::new();
+        for w in all.iter_mut() {
+            let projects: Vec<PathBuf> = w.projects.iter().map(|p| p.path.clone()).collect();
+            let base = w.guard.base().to_path_buf();
+            let mut h = self.map.remove(&w.name).unwrap_or_else(|| History {
+                projects: projects.clone(),
+                base: base.clone(),
+                ..Default::default()
+            });
+            if h.id.is_empty() {
+                h.id = crate::util::random_token(6);
+            }
+            let push = |h: &mut History, kind, path: &Path, was: Option<PathBuf>| {
+                h.rev += 1;
+                h.changes.push(Change {
+                    n: h.rev,
+                    at: now,
+                    kind,
+                    path: path.to_path_buf(),
+                    was,
+                });
+            };
+            let gone: Vec<PathBuf> = h
+                .projects
+                .iter()
+                .filter(|p| !projects.contains(p))
+                .cloned()
+                .collect();
+            let new: Vec<PathBuf> = projects
+                .iter()
+                .filter(|p| !h.projects.contains(p))
+                .cloned()
+                .collect();
+            for p in &gone {
+                push(&mut h, ChangeKind::Removed, p, None);
+            }
+            for p in &new {
+                push(&mut h, ChangeKind::Added, p, None);
+            }
+            if h.base != base && !h.projects.is_empty() && !projects.is_empty() {
+                let was = Some(h.base.clone());
+                push(&mut h, ChangeKind::Base, &base, was);
+            }
+            h.projects = projects;
+            h.base = base;
+            let n = h.changes.len();
+            h.changes.drain(..n.saturating_sub(MAX_CHANGES));
+            w.changes.clone_from(&h.changes);
+            w.rev = h.rev;
+            w.id.clone_from(&h.id);
+            next.insert(w.name.clone(), h);
+        }
+        if next == self.map {
+            return;
+        }
+        self.map = next;
+        if let Some(f) = &self.file {
+            match serde_json::to_vec(&self.map) {
+                Ok(d) => {
+                    if let Err(e) = crate::util::write_private_atomic(f, &d) {
+                        tracing::warn!("saving project history failed: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!("encoding project history failed: {e}"),
+            }
+        }
+    }
 }
 
 /// The config file a running server watches.
@@ -108,16 +281,24 @@ fn fixed_part(cfg: &Config) -> String {
 }
 
 impl Workspaces {
-    pub fn new(cfg: &Config, config_path: Option<&Path>) -> anyhow::Result<Self> {
+    /// `history`: the file that keeps project changes across restarts.
+    pub fn new(
+        cfg: &Config,
+        config_path: Option<&Path>,
+        history: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         let dd = &cfg.server.data_dir;
         let mut protected = vec![std::fs::canonicalize(dd).unwrap_or_else(|_| dd.clone())];
         if let Some(cp) = config_path {
             protected.push(std::fs::canonicalize(cp).unwrap_or_else(|_| cp.to_path_buf()));
         }
-        let all = build(cfg, &protected)?;
+        let mut all = build(cfg, &protected)?;
         warn_about(&all, dd);
+        let mut history = Histories::open(history);
+        history.note(&mut all);
         Ok(Self {
-            snap: RwLock::new(Arc::new(all)),
+            snap: RwLock::new(Arc::new(all.into_iter().map(Arc::new).collect())),
+            history: Mutex::new(history),
             protected,
             source: config_path.map(|p| Source {
                 path: p.to_path_buf(),
@@ -137,11 +318,11 @@ impl Workspaces {
         self.all().iter().find(|w| w.name == name).cloned()
     }
 
-    /// The configured workspaces among `grant`, in config order.
+    /// The configured workspaces among `grant` (keys), in config order.
     pub fn granted(&self, grant: &[String]) -> Vec<Arc<Workspace>> {
         self.all()
             .iter()
-            .filter(|w| grant.contains(&w.name))
+            .filter(|w| grant.contains(&w.key()))
             .cloned()
             .collect()
     }
@@ -163,8 +344,10 @@ impl Workspaces {
             Ok((cfg, all))
         });
         match res {
-            Ok((cfg, all)) => {
+            Ok((cfg, mut all)) => {
                 warn_about(&all, &cfg.server.data_dir);
+                crate::util::lock(&self.history).note(&mut all);
+                let all: Vec<Arc<Workspace>> = all.into_iter().map(Arc::new).collect();
                 let names: Vec<&str> = all.iter().map(|w| w.name.as_str()).collect();
                 tracing::info!("config reloaded: workspaces {}", names.join(", "));
                 if fixed_part(&cfg) != src.fixed {
@@ -179,22 +362,29 @@ impl Workspaces {
     }
 }
 
-fn build(cfg: &Config, protected: &[PathBuf]) -> anyhow::Result<Vec<Arc<Workspace>>> {
+fn build(cfg: &Config, protected: &[PathBuf]) -> anyhow::Result<Vec<Workspace>> {
     cfg.workspaces
         .iter()
         .map(|w| {
             let mut projects: Vec<Project> = Vec::new();
             for p in w.projects() {
-                let path = std::fs::canonicalize(&p.path).map_err(|e| {
-                    anyhow::anyhow!(
-                        "project {} in workspace '{}': {e}",
-                        p.path.display(),
-                        w.name
-                    )
-                })?;
-                if !path.is_dir() {
-                    anyhow::bail!("project {} is not a directory", p.path.display());
-                }
+                // A missing folder (deleted, or a drive not mounted) leaves the
+                // project out rather than stopping every workspace.
+                let path = match std::fs::canonicalize(&p.path) {
+                    Ok(path) if path.is_dir() => path,
+                    Ok(_) => {
+                        tracing::warn!("project {} is not a folder; left out", p.path.display());
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "project {} in workspace '{}' left out: {e}",
+                            p.path.display(),
+                            w.name
+                        );
+                        continue;
+                    }
+                };
                 if let Some(o) = projects
                     .iter()
                     .find(|o| o.path.starts_with(&path) || path.starts_with(&o.path))
@@ -213,14 +403,17 @@ fn build(cfg: &Config, protected: &[PathBuf]) -> anyhow::Result<Vec<Arc<Workspac
                 });
             }
             let roots = projects.iter().map(|p| p.path.clone()).collect();
-            Ok(Arc::new(Workspace {
+            Ok(Workspace {
                 name: w.name.clone(),
                 description: w.description.clone(),
                 mode: w.mode,
                 policy: CommandPolicy::new(&effective_commands(&cfg.commands, w))?,
                 guard: guard(&w.name, w.mode, roots, &cfg.deny, protected)?,
                 projects,
-            }))
+                changes: vec![],
+                rev: 0,
+                id: String::new(),
+            })
         })
         .collect()
 }
@@ -241,7 +434,7 @@ fn guard(
     )
 }
 
-fn warn_about(all: &[Arc<Workspace>], dd: &Path) {
+fn warn_about(all: &[Workspace], dd: &Path) {
     let home = crate::config::home_dir();
     let dd = std::fs::canonicalize(dd).unwrap_or_else(|_| dd.to_path_buf());
     for p in all.iter().flat_map(|w| &w.projects) {
@@ -258,6 +451,24 @@ fn warn_about(all: &[Arc<Workspace>], dd: &Path) {
             );
         }
     }
+}
+
+/// Drop a workspace from the project history file, for the CLI when it
+/// removes or renames one: a workspace added later under that name is new.
+pub fn forget(file: &Path, name: &str) -> anyhow::Result<()> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Ok(());
+    };
+    let mut map: BTreeMap<String, History> = serde_json::from_str(&text).unwrap_or_default();
+    if map.remove(name).is_some() {
+        crate::util::write_private_atomic(file, &serde_json::to_vec(&map)?)?;
+    }
+    Ok(())
+}
+
+/// The workspace name in a grant key.
+pub fn grant_name(key: &str) -> &str {
+    key.split_once('@').map_or(key, |(n, _)| n)
 }
 
 /// What a project is, from the files at its root.
@@ -331,8 +542,9 @@ mod tests {
             ),
             t.path(),
         );
-        let w = Workspaces::new(&ok, None).unwrap();
-        assert_eq!(w.granted(&["x".into(), "gone".into()]).len(), 1);
+        let w = Workspaces::new(&ok, None, None).unwrap();
+        let x = w.get("x").unwrap().key();
+        assert_eq!(w.granted(&[x, "x".into(), "gone".into()]).len(), 1);
         assert_eq!(w.get("x").unwrap().projects[0].kind, "rust");
         assert!(w.get("x").unwrap().describe(false).contains("  ./ rust\n"));
 
@@ -344,7 +556,7 @@ mod tests {
             ),
             t.path(),
         );
-        let err = Workspaces::new(&bad, None).err().unwrap().to_string();
+        let err = Workspaces::new(&bad, None, None).err().unwrap().to_string();
         assert!(err.contains("overlap"), "{err}");
     }
 
@@ -364,7 +576,7 @@ mod tests {
         };
         let path = t.path().join("c.toml");
         std::fs::write(&path, format!("{head}{}", ws("one"))).unwrap();
-        let w = Workspaces::new(&Config::load(&path).unwrap(), Some(&path)).unwrap();
+        let w = Workspaces::new(&Config::load(&path).unwrap(), Some(&path), None).unwrap();
         assert!(w.get("one").is_some());
 
         let bump = |text: String| {
@@ -382,5 +594,56 @@ mod tests {
         assert!(w.get("two").is_some());
         bump(format!("{head}[[workspace]]\nname = \"bad name\"\n"));
         assert!(w.get("two").is_some());
+    }
+
+    #[test]
+    fn project_history_and_ids() {
+        let t = tempfile::tempdir().unwrap();
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(t.path().join(d)).unwrap();
+        }
+        let file = t.path().join("projects.json");
+        let ws = |ps: &[&str]| {
+            let list: Vec<String> = ps
+                .iter()
+                .map(|p| format!("\"{}\"", t.path().join(p).display()))
+                .collect();
+            config(
+                &format!(
+                    "[[workspace]]\nname = \"x\"\nprojects = [{}]\n",
+                    list.join(", ")
+                ),
+                t.path(),
+            )
+        };
+        let first = Workspaces::new(&ws(&["a"]), None, Some(&file)).unwrap();
+        let x = first.get("x").unwrap();
+        assert!(x.changes.is_empty() && x.rev == 0);
+        let id = x.id.clone();
+
+        let second = Workspaces::new(&ws(&["a", "b"]), None, Some(&file)).unwrap();
+        let x = second.get("x").unwrap();
+        assert_eq!(x.id, id, "same name, same id across restarts");
+        let kinds: Vec<ChangeKind> = x.changes.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, [ChangeKind::Added, ChangeKind::Base]);
+        let text = x.changes_text(|_| true, 5);
+        assert!(
+            text.contains(" added b/\n") && text.contains("(was "),
+            "{text}"
+        );
+        assert!(x.changes_text(|c| c.n > 1, 5).lines().count() == 1);
+
+        let third = Workspaces::new(&ws(&["b"]), None, Some(&file)).unwrap();
+        let x = third.get("x").unwrap();
+        assert_eq!(x.rev, 4);
+        assert!(x.changes_text(|c| c.n > 2, 5).contains(" removed "));
+
+        forget(&file, "x").unwrap();
+        let fourth = Workspaces::new(&ws(&["b"]), None, Some(&file)).unwrap();
+        let x = fourth.get("x").unwrap();
+        assert!(
+            x.id != id && x.changes.is_empty(),
+            "forgotten: a new workspace"
+        );
     }
 }

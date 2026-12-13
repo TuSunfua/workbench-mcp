@@ -15,7 +15,7 @@ pub const MAX_SUMMARY: usize = 2000;
 pub const MAX_ITEMS: usize = 20;
 pub const MAX_ITEM: usize = 240;
 pub const MAX_FILES: usize = 40;
-pub const MAX_PATH: usize = 200;
+pub const MAX_PATH: usize = 400;
 const MAX_TOUCHED: usize = 60;
 const MAX_CMDS: usize = 20;
 /// Without an MCP session id, activity this close to the last activity joins

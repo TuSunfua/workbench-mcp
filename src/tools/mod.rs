@@ -386,6 +386,35 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     serde_json::from_value(args).map_err(|e| ToolError::msg(format!("invalid arguments: {e}")))
 }
 
+const MAX_CHANGE_LINES: usize = 5;
+/// Without session memory, project changes this recent are shown at a pick.
+const RECENT_CHANGES_SECS: u64 = 14 * 86_400;
+
+/// What `use_workspace` answers: the workspace, the paths rule, and the
+/// project changes since this caller's last session here.
+fn picked(c: &ToolCtx) -> String {
+    let w = &c.ws;
+    let mut s = format!("Working in {}{}", w.describe(false), paths_rule(w));
+    // A caller with no earlier session here has no old notes to mislead it.
+    let (since, head) = if c.cfg.memory.enabled {
+        match session::last_seen(c) {
+            Some(t) => (
+                t,
+                "since your last session here (UTC); paths in your notes may be old",
+            ),
+            None => return s,
+        }
+    } else {
+        let t = crate::util::now_secs().saturating_sub(RECENT_CHANGES_SECS);
+        (t, "in the last 14 days (UTC)")
+    };
+    let lines = w.changes_text(|ch| ch.at > since, MAX_CHANGE_LINES);
+    if !lines.is_empty() {
+        s.push_str(&format!("\nProject changes {head}:\n{lines}"));
+    }
+    s
+}
+
 /// The paths rule for a workspace, one line.
 pub fn paths_rule(w: &Workspace) -> String {
     if w.projects.is_empty() {
@@ -449,10 +478,16 @@ pub async fn call(caller: &Caller, name: &str, args: Value) -> (String, bool) {
         "use_workspace" => {
             return match parse::<UseArgs>(args) {
                 Ok(a) => match crate::mcp::pick_workspace(caller, &a.name) {
-                    Ok(w) => (
-                        format!("Working in {}{}", w.describe(false), paths_rule(&w)),
-                        false,
-                    ),
+                    Ok(w) => {
+                        let ctx = ToolCtx {
+                            app: caller.app.clone(),
+                            ws: w,
+                            client_id: caller.client_id.clone(),
+                            family: caller.family.clone(),
+                            sid: caller.sid.clone(),
+                        };
+                        (picked(&ctx), false)
+                    }
                     Err(e) => (format!("error: {e}"), true),
                 },
                 Err(ToolError::Msg(m) | ToolError::Output(m)) => (format!("error: {m}"), true),
@@ -463,6 +498,18 @@ pub async fn call(caller: &Caller, name: &str, args: Value) -> (String, bool) {
     let Some(ws) = caller.ws.clone() else {
         return (format!("error: {}", pick_hint(caller)), true);
     };
+    let notice = caller
+        .sid
+        .as_deref()
+        .and_then(|sid| crate::mcp::catch_up(&caller.app, sid, &ws))
+        .map(|heard| {
+            format!(
+                "The owner changed this workspace's projects during your session (UTC); \
+                 recheck paths you noted:\n{}{}\n\n",
+                ws.changes_text(|c| c.n > heard, MAX_CHANGE_LINES),
+                paths_rule(&ws)
+            )
+        });
     let ctx = &ToolCtx {
         app: caller.app.clone(),
         ws,
@@ -515,6 +562,9 @@ pub async fn call(caller: &Caller, name: &str, args: Value) -> (String, bool) {
         let cut = crate::util::floor_boundary(&text, max - 80);
         text.truncate(cut);
         text.push_str("\n[output truncated at max_output_chars]");
+    }
+    if let Some(n) = notice {
+        text.insert_str(0, &n);
     }
     (text, is_err)
 }

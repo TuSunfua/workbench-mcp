@@ -466,6 +466,20 @@ impl Store {
         Some(rec.clone())
     }
 
+    /// Does any token of this family still work?
+    pub fn family_alive(&self, family: &str) -> bool {
+        let g = lock(&self.inner);
+        let now = now_secs();
+        g.p.access.values().any(|a| {
+            a.family == family && a.expires_at > now && g.p.clients.contains_key(&a.client_id)
+        }) || g.p.refresh.values().any(|r| {
+            r.family == family
+                && !r.used
+                && r.expires_at > now
+                && g.p.clients.contains_key(&r.client_id)
+        })
+    }
+
     /// Sign out one connector: drop the client and all its tokens.
     pub fn revoke_client(&self, client_id: &str) -> bool {
         let mut g = lock(&self.inner);
@@ -622,7 +636,10 @@ mod tests {
             ["w"]
         );
         assert_eq!(s.connectors().len(), 2);
+        let fam = s.validate_access(&t2.access_token).unwrap().family;
+        assert!(s.family_alive(&fam));
         assert!(s.revoke_client(&a));
+        assert!(!s.family_alive(&fam));
         assert!(s.validate_access(&t2.access_token).is_none());
         assert!(s.validate_access(&tb.access_token).is_some());
         assert_eq!(s.connectors()[0].client.client_id, b);

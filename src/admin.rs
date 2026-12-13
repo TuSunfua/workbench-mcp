@@ -58,7 +58,7 @@ impl ConfigDoc {
     pub fn check(&self) -> Result<Config> {
         let mut cfg: Config = toml::from_str(&self.doc.to_string())?;
         cfg.finish()?;
-        crate::workspace::Workspaces::new(&cfg, None)?;
+        crate::workspace::Workspaces::new(&cfg, None, None)?;
         Ok(cfg)
     }
 

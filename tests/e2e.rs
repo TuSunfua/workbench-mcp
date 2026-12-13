@@ -277,8 +277,27 @@ async fn connect_with(
         .unwrap()
         .to_string();
 
+    // Inputs are named ws_<name>@<id>: map the names asked for to them; with
+    // one workspace the page carries it as a hidden input.
+    let inputs: Vec<String> = html
+        .split("name='ws_")
+        .skip(1)
+        .filter_map(|x| x.split('\'').next())
+        .map(|k| format!("ws_{k}"))
+        .collect();
+    let picked: Vec<String> = if grant.is_empty() {
+        inputs.clone()
+    } else {
+        grant
+            .iter()
+            .filter_map(|(n, _)| inputs.iter().find(|i| i.starts_with(&format!("{n}@"))))
+            .cloned()
+            .collect()
+    };
+    let owned: Vec<(&str, &str)> = picked.iter().map(|k| (k.as_str(), "on")).collect();
+    let grant = owned.as_slice();
     let code = format!("{:06}", totp_code(&e.key, now_secs() / 30 + step_offset));
-    if !grant.is_empty() {
+    if html.contains("type=checkbox name='ws_") {
         // With several workspaces, ticking none is refused before the password is checked.
         assert!(html.contains("name='ws_"), "{html}");
         let (s, _, html) = send(
@@ -757,6 +776,11 @@ async fn login_lockout() {
         .next()
         .unwrap()
         .to_string();
+    let ws = html
+        .split("name='")
+        .find_map(|x| x.split('\'').next().filter(|n| n.starts_with("ws_")))
+        .unwrap()
+        .to_string();
     for _ in 0..5 {
         send(
             &e.app,
@@ -767,6 +791,7 @@ async fn login_lockout() {
                     ("password", "bad"),
                     ("totp", "000000"),
                     ("action", "approve"),
+                    (&ws, "on"),
                 ])))
                 .unwrap(),
         )
@@ -783,6 +808,7 @@ async fn login_lockout() {
                 ("password", PASSWORD),
                 ("totp", &code),
                 ("action", "approve"),
+                (&ws, "on"),
             ])))
             .unwrap(),
     )
@@ -1829,7 +1855,7 @@ async fn each_session_works_in_one_workspace() {
         "{txt}"
     );
 
-    // Jobs belong to the connector that started them.
+    // Jobs belong to the connector and the workspace that started them.
     let (txt, _) = stool(
         &e,
         &both,
@@ -1841,7 +1867,11 @@ async fn each_session_works_in_one_workspace() {
     let id = job_id(&txt);
     let (txt, err) = tool(&e.app, &only_main, "read_output", json!({"id": id})).await;
     assert!(err && txt.contains("unknown"), "{txt}");
-    let (txt, _) = stool(&e, &both, &sid, "read_output", json!({"id": id})).await;
+    let (txt, err) = stool(&e, &both, &sid, "read_output", json!({"id": id})).await;
+    assert!(err && txt.contains("unknown"), "{txt}");
+    let sid3 = init(&e, &both).await;
+    stool(&e, &both, &sid3, "use_workspace", json!({"name":"main"})).await;
+    let (txt, _) = stool(&e, &both, &sid3, "read_output", json!({"id": id})).await;
     assert!(txt.contains("(exit 0"), "{txt}");
 }
 
@@ -1931,4 +1961,109 @@ async fn a_dropped_connection_leaves_the_command_running() {
         !err && txt.contains("(exit 0") && txt.contains("finished"),
         "{txt}"
     );
+}
+
+/// Make the running server see the config file changed now.
+async fn reload(e: &Env, step: u64) {
+    let f = std::fs::File::options()
+        .write(true)
+        .open(&e.config)
+        .unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5 * step))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+}
+
+#[tokio::test]
+async fn project_and_workspace_lifecycle() {
+    let e = setup_with("[[command]]\nprogram = \"sleep\"\nread_only = true\n");
+    let two = e.ws.parent().unwrap().join("two");
+    let (_, access, _) = connect(&e, 0).await;
+
+    // Session 1 works in the one project, then the owner adds a second.
+    let s1 = init(&e, &access).await;
+    let (txt, err) = stool(
+        &e,
+        &access,
+        &s1,
+        "write_file",
+        json!({"path":"src/a.rs","content":"// a\n"}),
+    )
+    .await;
+    assert!(!err, "{txt}");
+    let (txt, _) = stool(
+        &e,
+        &access,
+        &s1,
+        "run_command",
+        json!({"program":"sleep","args":["30"],"wait_secs":0}),
+    )
+    .await;
+    let job = job_id(&txt);
+    let mut doc = workbench_mcp::admin::ConfigDoc::open(&e.config).unwrap();
+    doc.add_project("ws", &two, None).unwrap();
+    doc.save().unwrap();
+    reload(&e, 1).await;
+
+    // The running session hears about it once, on its next call.
+    let (txt, err) = stool(&e, &access, &s1, "read_file", json!({"path":"ws/src/a.rs"})).await;
+    assert!(!err, "{txt}");
+    assert!(
+        txt.starts_with("The owner changed this workspace's projects")
+            && txt.contains(" added two/\n")
+            && txt.contains("relative paths now start at")
+            && txt.contains("// a"),
+        "{txt}"
+    );
+    let (txt, _) = stool(&e, &access, &s1, "read_file", json!({"path":"ws/src/a.rs"})).await;
+    assert!(!txt.contains("The owner changed"), "{txt}");
+
+    // A later session sees the change at its pick, and old notes in today's paths.
+    let (s2, _) = init_bare(&e, &access).await;
+    let (txt, _) = stool(&e, &access, &s2, "use_workspace", json!({"name":"ws"})).await;
+    assert!(
+        txt.contains("Project changes since your last session here") && txt.contains(" added two/"),
+        "{txt}"
+    );
+    let (txt, _) = stool(
+        &e,
+        &access,
+        &s2,
+        "session_memory",
+        json!({"action":"get","id":1}),
+    )
+    .await;
+    assert!(txt.contains("ws/src/a.rs"), "{txt}");
+
+    // Removing the project its command runs in stops the command.
+    let mut doc = workbench_mcp::admin::ConfigDoc::open(&e.config).unwrap();
+    doc.remove_project("ws", &e.ws).unwrap();
+    doc.save().unwrap();
+    reload(&e, 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let (txt, _) = stool(&e, &access, &s1, "read_output", json!({"id": job})).await;
+    assert!(txt.contains("no longer in a project"), "{txt}");
+    assert!(txt.contains(" removed "), "{txt}");
+
+    // A workspace removed and added again under its name is new: old grants
+    // do not reach it.
+    let mut doc = workbench_mcp::admin::ConfigDoc::open(&e.config).unwrap();
+    doc.remove_workspace("ws").unwrap();
+    doc.save().unwrap();
+    reload(&e, 3).await;
+    let hello = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+    let (st, _, _) = mcp_raw(&e, &access, None, hello.clone()).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let mut doc = workbench_mcp::admin::ConfigDoc::open(&e.config).unwrap();
+    doc.add_workspace(
+        "ws",
+        Some(workbench_mcp::config::Mode::ReadWrite),
+        None,
+        std::slice::from_ref(&two),
+    )
+    .unwrap();
+    doc.save().unwrap();
+    reload(&e, 4).await;
+    let (st, _, _) = mcp_raw(&e, &access, None, hello).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }

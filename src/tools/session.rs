@@ -42,11 +42,54 @@ pub fn book_key(c: &ToolCtx) -> (String, String) {
             (format!("agent:{p}"), format!("agent profile '{p}'"))
         }
     };
-    let ws = &c.ws.name;
     (
-        format!("{key} ws:{ws}"),
-        format!("{label} in workspace '{ws}'"),
+        format!("{key} ws:{}", c.ws.key()),
+        format!("{label} in workspace '{}'", c.ws.name),
     )
+}
+
+/// When this caller's last session in this workspace ended, other than the
+/// current one.
+pub fn last_seen(c: &ToolCtx) -> Option<u64> {
+    if !c.cfg.memory.enabled {
+        return None;
+    }
+    let (key, _) = book_key(c);
+    let cur = c.memory.current_id(&key, c.sid.as_deref());
+    let book = c.memory.book(&key);
+    book.sessions
+        .iter()
+        .filter(|s| Some(s.id) != cur)
+        .map(|s| s.updated)
+        .max()
+}
+
+/// Paths are kept absolute, so notes stay right when projects are added or
+/// removed and relative paths start elsewhere.
+fn stored(c: &ToolCtx, p: &str) -> String {
+    match c.ws.guard.absolute(p) {
+        Some(a) if !p.trim().is_empty() => a.to_string_lossy().into_owned(),
+        _ => p.to_string(),
+    }
+}
+
+/// A stored path as the agent passes it today.
+fn shown(c: &ToolCtx, p: &str) -> String {
+    if p.starts_with('/') {
+        c.ws.guard.display_abs(std::path::Path::new(p))
+    } else {
+        p.to_string()
+    }
+}
+
+fn shown_session(c: &ToolCtx, s: &memory::Session) -> memory::Session {
+    let mut s = s.clone();
+    if !s.path.is_empty() {
+        s.path = shown(c, &s.path);
+    }
+    s.files = s.files.iter().map(|f| shown(c, f)).collect();
+    s.touched = s.touched.iter().map(|(f, n)| (shown(c, f), *n)).collect();
+    s
 }
 
 /// Called after each successful tool call.
@@ -55,8 +98,9 @@ pub fn record(c: &ToolCtx, touched: &[String], command: Option<&str>) {
         return;
     }
     let (key, label) = book_key(c);
+    let touched: Vec<String> = touched.iter().map(|p| stored(c, p)).collect();
     c.memory
-        .record(&key, &label, c.sid.as_deref(), touched, command);
+        .record(&key, &label, c.sid.as_deref(), &touched, command);
 }
 
 fn related(a: &str, b: &str) -> bool {
@@ -95,14 +139,24 @@ pub fn session_memory(c: &ToolCtx, a: SessionArgs) -> ToolResult {
                 return Ok(out);
             }
             let want = a.path.as_deref().unwrap_or("");
-            let mut list: Vec<&memory::Session> = book
+            let want_shown = if want.trim().is_empty() {
+                String::new()
+            } else {
+                shown(c, &stored(c, want))
+            };
+            let all: Vec<memory::Session> = book
                 .sessions
                 .iter()
-                .filter(|s| Some(s.id) != cur && related(&s.path, want))
+                .filter(|s| Some(s.id) != cur)
+                .map(|s| shown_session(c, s))
+                .collect();
+            let mut list: Vec<&memory::Session> = all
+                .iter()
+                .filter(|s| related(&s.path, &want_shown))
                 .collect();
             if list.is_empty() && !want.is_empty() {
                 let _ = writeln!(out, "(none under '{want}'; showing all)");
-                list = book.sessions.iter().filter(|s| Some(s.id) != cur).collect();
+                list = all.iter().collect();
             }
             let mut opens = String::new();
             for s in list.iter().filter(|s| !s.open.is_empty()).take(3) {
@@ -153,16 +207,16 @@ pub fn session_memory(c: &ToolCtx, a: SessionArgs) -> ToolResult {
                 .iter()
                 .find(|s| s.id == id)
                 .ok_or_else(|| ToolError::msg(format!("no session #{id}")))?;
-            Ok(memory::detail(s))
+            Ok(memory::detail(&shown_session(c, s)))
         }
         "save" => {
             let note = Note {
                 id: a.id,
                 title: a.title,
-                path: a.path,
+                path: a.path.map(|p| stored(c, &p)),
                 summary: a.summary,
                 open: a.open,
-                files: a.files,
+                files: a.files.map(|f| f.iter().map(|p| stored(c, p)).collect()),
             };
             if note.title.is_none()
                 && note.summary.is_none()

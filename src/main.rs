@@ -347,7 +347,11 @@ fn connectors_cmd(dd: &std::path::Path, cmd: ConnectorsCmd) -> Result<()> {
                     if c.workspaces.is_empty() {
                         "none (connect again)".into()
                     } else {
-                        c.workspaces.join(", ")
+                        c.workspaces
+                            .iter()
+                            .map(|k| workbench_mcp::workspace::grant_name(k))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     }
                 );
             }
@@ -537,7 +541,7 @@ fn workspace_cmd(path: &Path, cmd: WorkspaceCmd) -> Result<()> {
     match cmd {
         WorkspaceCmd::List => {
             let cfg = Config::load(path)?;
-            let all = Workspaces::new(&cfg, None)?.all();
+            let all = Workspaces::new(&cfg, None, None)?.all();
             if all.is_empty() {
                 ui::note(NO_WORKSPACE);
             }
@@ -573,12 +577,19 @@ fn workspace_cmd(path: &Path, cmd: WorkspaceCmd) -> Result<()> {
 
 const NO_WORKSPACE: &str = "no workspace yet: add one with `workbench-mcp workspace add <name>`";
 
+/// A workspace added later under this name starts fresh: no old grants,
+/// notes or project history.
+fn forget_history(path: &Path, name: &str) -> Result<()> {
+    let dd = Config::load(path)?.server.data_dir;
+    workbench_mcp::workspace::forget(&dd.join("projects.json"), name)
+}
+
 fn named_cmd(path: &Path, name: &str, cmd: NamedCmd) -> Result<()> {
     let open = || ConfigDoc::open(path);
     match cmd {
         NamedCmd::Show => {
             let cfg = Config::load(path)?;
-            let all = Workspaces::new(&cfg, None)?.all();
+            let all = Workspaces::new(&cfg, None, None)?.all();
             let w = all.iter().find(|w| w.name == name).with_context(|| {
                 format!("no workspace '{name}'; see `workbench-mcp workspace list`")
             })?;
@@ -594,6 +605,7 @@ fn named_cmd(path: &Path, name: &str, cmd: NamedCmd) -> Result<()> {
             doc.set_workspace(name, rename.as_deref(), mode, description.as_deref())?;
             saved(&doc, &format!("updated workspace '{name}'"))?;
             if let Some(n) = rename.filter(|n| n != name) {
+                forget_history(path, name)?;
                 ui::note(&format!(
                     "connectors granted '{name}' must connect again to use '{n}'"
                 ));
@@ -603,7 +615,8 @@ fn named_cmd(path: &Path, name: &str, cmd: NamedCmd) -> Result<()> {
         NamedCmd::Remove => {
             let mut doc = open()?;
             doc.remove_workspace(name)?;
-            saved(&doc, &format!("removed workspace '{name}'"))
+            saved(&doc, &format!("removed workspace '{name}'"))?;
+            forget_history(path, name)
         }
         NamedCmd::Project { cmd } => {
             let mut doc = open()?;

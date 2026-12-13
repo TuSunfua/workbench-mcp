@@ -32,7 +32,8 @@ A single-binary MCP server (Rust 2021, MSRV 1.88, tokio + axum) that gives remot
 
 - Every file path goes through `PathGuard`; every write also through `check_write`. Every command through the workspace's policy and `check_arg_path`. No shell, no bypass.
 - A connector only sees the workspaces granted at approval; a session works in one of them (`ToolCtx.ws`). Never resolve paths against other workspaces inside a tool call.
-- Jobs belong to the token family that started them.
+- Jobs belong to the token family and workspace that started them, and stop when either is gone.
+- Grants name a workspace by `name@id`; a removed or renamed workspace never comes back under an old grant.
 - No workspace or project is special: no "first", no default.
 - Claude is supported best but never assumed: no hardcoded client names, origins or wording outside config defaults and `agent_context` profiles.
 - Secrets never reach the agent, the audit log or `state.json` (hashes only).

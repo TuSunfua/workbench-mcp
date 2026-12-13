@@ -34,9 +34,18 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 
 ## Workspaces, grants and sessions
 
-- Config: workspaces → projects. Project names are unique per workspace; projects of one workspace never overlap. One folder may sit in several workspaces, each with its own mode and commands.
-- `Workspaces` holds an `Arc` snapshot behind a `RwLock`. At most once a second a request checks the config file's mtime; on change it loads and validates the file and swaps the snapshot. A broken file keeps the old snapshot and logs a warning; changes outside workspaces, commands, `[deny]` and `[limits]` are logged as needing a restart. Running jobs and calls keep the `Arc<Workspace>` they started with.
-- Approval: the owner ticks workspaces on `/authorize`; the grant (names) is stored on the code, refresh and access records of that token family.
+- Config: workspaces → projects. Projects are known by path; projects of one workspace never overlap. One folder may sit in several workspaces, each with its own mode and commands. A project whose folder is missing (deleted, drive not mounted) is left out with a warning instead of stopping every workspace.
+- `Workspaces` holds an `Arc` snapshot behind a `RwLock`. At most once a second a request, and every 2 s a background tick, checks the config file's mtime; on change it loads and validates the file and swaps the snapshot. A broken file keeps the old snapshot and logs a warning; changes outside workspaces, commands, `[deny]` and `[limits]` are logged as needing a restart. A call keeps the `Arc<Workspace>` it started with; a running job re-checks its rules every second (see Commands).
+- Approval: the owner ticks workspaces on `/authorize`; the grant is stored on the code, refresh and access records of that token family as keys `name@id`. The page names its inputs by key too, so a workspace replaced after the page was shown is not granted.
+
+## Workspace lifecycle (`projects.json` in the data dir)
+
+- Each workspace gets a random id the first time the server sees it; the id stays while the name stays, across restarts. Grants, job owners and session memory books use it.
+- Removing a workspace drops its entry; adding one back under the same name, or renaming, gives a new id. Old tokens do not reach the new workspace (the connector approves again), old jobs stop, old notes are not shown. `workspace <name> remove` and `set --rename` also drop the entry from the file, so this holds when the server is down; the background tick makes it hold for hand edits made a few seconds apart.
+- The server compares each workspace's projects with what it saw last (at start and on every reload) and records `added`, `removed` and a moved base (relative paths start elsewhere), keeping the last 20 per workspace. This is what agents need to read old notes right:
+  - `use_workspace` adds the changes since this caller's last session in the workspace (from session memory; with memory off, the last 14 days). A caller with no earlier session gets none.
+  - A session that is already working gets the changes once, in front of its next tool result, with the new paths rule. The MCP session stores the last change number it was told.
+- Adding a project to a granted workspace gives the connectors of that workspace access to it; that is what a workspace grant means. Changing the mode takes effect on the next call.
 - Request: `mcp::handle` builds a `Caller` (granted workspaces from the current snapshot, session id, the session's workspace if picked). Every session starts with no workspace, even with one granted; only `server_info` and `use_workspace` work until the agent picks; the pick is stored on the MCP session and cannot change (a new session picks again). A pick that is no longer granted is dropped. Picks live in memory, so after a restart the agent picks again.
 - `tools::call` then builds `ToolCtx {app, ws, client_id, family, sid}`. Tools only see `ws.guard` and `ws.policy`.
 - Tool listing: write tools appear if a granted workspace (or the picked one) is `read_write`; command tools if one allows a program; `use_workspace` always.
@@ -53,8 +62,8 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 
 - Each `run_command` is a `Job` driven by its own tokio task, holding one command slot (`OwnedSemaphorePermit`) until it ends.
 - The call waits `min(wait_secs, command_wait_secs)`, then renders what it has: the full result if the job ended, else a short view and the job id. The job survives a dropped connection.
-- `drive` ends a job on exit, timeout, `stop`, or the kill switch (checked every second), then kills the process group and gives the output pumps 2 s to drain (grandchildren may keep pipes open).
-- A job is owned by the token family that started it; `read_output` only finds its own.
+- `drive` ends a job on exit, timeout, `stop`, the kill switch, or when what allowed it is gone: its connector signed out, its workspace removed, its folder no longer in a project, or its program, arguments or mode no longer allowed. These are checked every second; then the process group is killed and the output pumps get 2 s to drain (grandchildren may keep pipes open).
+- A job is owned by the token family and workspace that started it; `read_output` only finds its own.
 - `Jobs` keeps every running job and the newest finished ones, within a byte cap; the oldest finished jobs are dropped first.
 - The `GroupGuard` drops before the `Child`, so the leader is not yet reaped and its group id cannot be reused when the group is killed.
 - Output is cleaned of terminal escapes and carriage-return redraws (progress bars) before it is shown or paged. Long output is shown as head + tail; `read_output` pages the rest, and with no id lists the family's recent jobs.
@@ -73,7 +82,8 @@ Line-based patterns per language: fast, no parser per language, good enough to n
 
 ## Session memory (`memory.rs`)
 
-- **Isolated:** the server picks the book from the OAuth token (per client, or per agent profile with `scope = "agent"`) and the session's workspace, never the agent.
+- **Isolated:** the server picks the book from the OAuth token (per client, or per agent profile with `scope = "agent"`) and the session's workspace id, never the agent.
+- **Stable paths:** paths are stored absolute and shown relative to today's base, so a project added or removed later does not make old notes point elsewhere; a path no longer in a project is shown absolute.
 - **Small:** a session is a title, a short summary, open items and file paths. No transcripts, no file contents. Recall is one line per session.
 - **Safe:** text is length-capped, control characters stripped and secrets redacted before storing; files are 0600 in a 0700 folder; old sessions are pruned.
 - No in-memory cache: every change reads, edits and atomically rewrites the book under one lock, so `workbench-mcp memory clear` works while the server runs. Reads are recorded at most once a minute to avoid an fsync per read.

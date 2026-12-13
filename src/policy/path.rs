@@ -222,6 +222,12 @@ impl PathGuard {
         }
     }
 
+    /// Where `input` points, without touching the disk: relative input
+    /// starts at the base. `None` if it climbs above `/`.
+    pub fn absolute(&self, input: &str) -> Option<PathBuf> {
+        normalize(&self.base.join(input.trim()))
+    }
+
     /// Relative display path for an absolute path inside a root.
     pub fn display_abs(&self, abs: &Path) -> String {
         match self.locate(abs) {

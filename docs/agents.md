@@ -25,6 +25,7 @@ A connector is granted one or more workspaces. Each agent session works in exact
 - The same rule holds with one granted workspace or many, so there is no case to reason about. `initialize` instructions give four fixed steps (pick, read the owner's rules and recall, work, save) and list the granted workspaces: description, projects with kind and description, programs it may run. The list is in config order; no workspace or project is marked as preferred.
 - The agent's first call is `use_workspace {name}`, picking from the owner's prompt (or asking if it is unclear). Until then every other tool returns the list. The pick is fixed: picking another returns an error, and a new session picks again. This keeps the agent from weighing workspaces or commands on every call.
 - After a server restart the agent picks again; a removed or no longer granted workspace must be picked anew.
+- When the owner adds or removes projects, relative paths may start somewhere else. `use_workspace` lists the changes since the caller's last session there, and a session already working gets them once in front of its next result, so the agent never reads old notes against a new base without knowing.
 
 ## Paths
 
@@ -132,7 +133,7 @@ On `initialize` the server hands out an `Mcp-Session-Id` bound to the OAuth clie
 
 - **Recorded by the server:** files changed through `edit_file`, `write_file`, `apply_patch` and `file_op` (paths and counts only), commands like `cargo test` (program and subcommand, no arguments), the number of calls. A read-only session records nothing.
 - **Written by the agent:** at the end, `session_memory(action="save", title, summary, open, files)`: title ≤120 characters, summary ≤2000 (goal, changes, decisions), open items, main files.
-- **Next session:** `session_memory()` returns one line per session plus open items within ~1800 characters (`recall_chars`); `path=` filters by folder; `action="get", id=N` gives details.
+- **Next session:** `session_memory()` returns one line per session plus open items within ~1800 characters (`recall_chars`); `path=` filters by folder; `action="get", id=N` gives details. Paths are stored absolute and shown in today's form, so they stay right after projects change.
 
 It saves tokens because it keeps no transcripts or file contents, only the agent's own summary, and recall is a compact list.
 

@@ -400,14 +400,18 @@ fn consent(
     let mut boxes = String::new();
     if let [w] = all.as_slice() {
         boxes.push_str("<p class=h>Workspace</p>");
-        boxes.push_str(&card(w, ""));
+        let input = format!(
+            "<input type=hidden name='ws_{}' value=on>",
+            html_escape(&w.key())
+        );
+        boxes.push_str(&card(w, &input));
     } else {
         boxes.push_str("<p class=h>Workspaces it may use <span class=muted>(it sees nothing of the others; each session picks one)</span></p>");
         for w in all.iter() {
             let input = format!(
                 "<input type=checkbox name='ws_{}'{}>",
-                html_escape(&w.name),
-                if checked.contains(&w.name) {
+                html_escape(&w.key()),
+                if checked.contains(&w.key()) {
                     " checked"
                 } else {
                     ""
@@ -466,14 +470,13 @@ pub async fn authorize_post(
         })
         .and_then(|c| c.client_name);
     let all = app.workspaces.all();
-    let grant: Vec<String> = match all.as_slice() {
-        [w] => vec![w.name.clone()],
-        _ => all
-            .iter()
-            .filter(|w| f.contains_key(&format!("ws_{}", w.name)))
-            .map(|w| w.name.clone())
-            .collect(),
-    };
+    // Keys, not names: a workspace replaced after the page was shown is not
+    // granted by a tick on the old one.
+    let grant: Vec<String> = all
+        .iter()
+        .map(|w| w.key())
+        .filter(|k| f.contains_key(&format!("ws_{k}")))
+        .collect();
     if grant.is_empty() {
         return consent(
             &app,
@@ -532,14 +535,19 @@ pub async fn authorize_post(
         }
     }
     let code = app.store.issue_code(&p);
+    let names: Vec<&str> = p
+        .workspaces
+        .iter()
+        .map(|k| crate::workspace::grant_name(k))
+        .collect();
     app.audit.log(
         "consent_approved",
-        json!({ "client_id": p.client_id, "client_name": name, "workspaces": p.workspaces }),
+        json!({ "client_id": p.client_id, "client_name": name, "workspaces": names }),
     );
     tracing::info!(
         "connected {} to {}",
         name.as_deref().unwrap_or(&p.client_id),
-        p.workspaces.join(", ")
+        names.join(", ")
     );
     let iss = app.cfg.public_origin();
     let mut pairs = vec![("code", code.as_str()), ("iss", iss.as_str())];

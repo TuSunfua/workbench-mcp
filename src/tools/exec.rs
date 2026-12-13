@@ -93,7 +93,7 @@ struct End {
 /// afterwards for `read_output`.
 pub struct Job {
     id: u64,
-    /// Token family of the connection that started it.
+    /// Token family of the connection that started it, and the workspace.
     owner: String,
     title: String,
     started: Instant,
@@ -196,7 +196,7 @@ impl Jobs {
             .collect()
     }
 
-    /// A job, only for the connection (token family) that started it.
+    /// A job, only for the connection (token family) and workspace that started it.
     fn get(&self, id: u64, owner: &str) -> Option<Arc<Job>> {
         lock(&self.inner)
             .1
@@ -421,9 +421,16 @@ pub async fn run_command(app: &ToolCtx, a: RunArgs) -> ToolResult {
         .map_err(|e| ToolError::msg(format!("spawn failed: {e}")))?;
     let group = GroupGuard::new(child.id(), Arc::clone(&app.app));
     let title = format!("$ {} {}", a.program, shell_quote(&a.args));
-    let job = app.jobs.add(title, lim.capture_bytes, &app.family);
+    let job = app.jobs.add(title, lim.capture_bytes, &job_owner(app));
     let out = tokio::spawn(pump(child.stdout.take().unwrap(), Arc::clone(&job), false));
     let err = tokio::spawn(pump(child.stderr.take().unwrap(), Arc::clone(&job), true));
+    let still = Allowed {
+        family: app.family.clone(),
+        ws: app.ws.key(),
+        cwd: cwd.abs.clone(),
+        program: a.program.clone(),
+        args: a.args.clone(),
+    };
     tokio::spawn(drive(
         Arc::clone(&app.app),
         child,
@@ -431,13 +438,56 @@ pub async fn run_command(app: &ToolCtx, a: RunArgs) -> ToolResult {
         permit,
         Arc::clone(&job),
         (out, err),
-        timeout,
+        (timeout, still),
     ));
     job.wait(wait.saturating_sub(called.elapsed())).await;
     render(app, &job)
 }
 
-/// Run a job to its end (exit, timeout, stop or lock), then kill its whole process group.
+fn job_owner(app: &ToolCtx) -> String {
+    format!("{} {}", app.family, app.ws.key())
+}
+
+/// What a running command was allowed under, checked again each second so a
+/// connector, workspace, project or command rule the owner removes stops it.
+struct Allowed {
+    family: String,
+    ws: String,
+    cwd: std::path::PathBuf,
+    program: String,
+    args: Vec<String>,
+}
+
+impl Allowed {
+    fn refused(&self, app: &App) -> Option<&'static str> {
+        if !app.store.family_alive(&self.family) {
+            return Some("stopped: its connector was signed out");
+        }
+        let all = app.workspaces.all();
+        let Some(w) = all.iter().find(|w| w.key() == self.ws) else {
+            return Some("stopped: its workspace was removed");
+        };
+        let Ok(cwd) = w
+            .guard
+            .resolve(&self.cwd.to_string_lossy(), Intent::Existing)
+        else {
+            return Some("stopped: its folder is no longer in a project");
+        };
+        let rule_ok = w.policy.check(w.mode, &self.program, &self.args).is_ok();
+        if !rule_ok
+            || self
+                .args
+                .iter()
+                .any(|a| w.guard.check_arg_path(&cwd, a).is_err())
+        {
+            return Some("stopped: the owner no longer allows this command");
+        }
+        None
+    }
+}
+
+/// Run a job to its end (exit, timeout, stop, lock, or a rule change), then
+/// kill its whole process group.
 async fn drive(
     app: App,
     mut child: tokio::process::Child,
@@ -445,7 +495,7 @@ async fn drive(
     _slot: tokio::sync::OwnedSemaphorePermit,
     job: Arc<Job>,
     pumps: (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>),
-    timeout: u64,
+    (timeout, still): (u64, Allowed),
 ) {
     let deadline = tokio::time::sleep(Duration::from_secs(timeout));
     tokio::pin!(deadline);
@@ -455,9 +505,14 @@ async fn drive(
             s = child.wait() => break s.map_err(|e| format!("wait failed: {e}")),
             () = &mut deadline => break Err(format!("TIMED OUT after {timeout}s, killed")),
             () = job.stop.notified() => break Err("stopped".into()),
-            _ = tick.tick() => if app.is_disabled() {
-                break Err("stopped: server locked by owner".into());
-            },
+            _ = tick.tick() => {
+                if app.is_disabled() {
+                    break Err("stopped: server locked by owner".into());
+                }
+                if let Some(why) = still.refused(&app) {
+                    break Err(why.into());
+                }
+            }
         }
     };
     group.kill();
@@ -630,7 +685,7 @@ pub async fn read_output(app: &ToolCtx, a: ReadOutputArgs) -> ToolResult {
     };
     let job = app
         .jobs
-        .get(id, &app.family)
+        .get(id, &job_owner(app))
         .ok_or_else(|| ToolError::msg("unknown output id (only recent outputs are kept)"))?;
     if a.stop && job.running() {
         job.stop.notify_one();
@@ -663,7 +718,7 @@ pub async fn read_output(app: &ToolCtx, a: ReadOutputArgs) -> ToolResult {
 
 /// This connection's recent commands, e.g. to find one again after a lost reply.
 fn list_jobs(app: &ToolCtx) -> String {
-    let jobs = app.jobs.of(&app.family);
+    let jobs = app.jobs.of(&job_owner(app));
     if jobs.is_empty() {
         return "no recent commands".into();
     }
