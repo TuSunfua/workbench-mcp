@@ -196,9 +196,26 @@ pub fn router(app: App) -> Router {
         )
         .route("/token", post(crate::oauth::token))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/icon.png", get(|| async { png(ICON) }))
+        .route("/favicon.ico", get(|| async { png(ICON) }))
+        .route("/logo.png", get(|| async { png(LOGO) }))
         .layer(middleware::from_fn_with_state(app.clone(), guard_layer))
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(app)
+}
+
+pub const ICON: &[u8] = include_bytes!("../assets/icon.png");
+const LOGO: &[u8] = include_bytes!("../assets/logo.png");
+
+fn png(bytes: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn method_not_allowed() -> Response {
@@ -274,7 +291,7 @@ async fn guard_layer(State(app): State<App>, req: Request<Body>, next: Next) -> 
     h.insert(
         "content-security-policy",
         HeaderValue::from_static(
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
     resp
@@ -311,13 +328,11 @@ pub async fn serve(app: App) -> anyhow::Result<()> {
         .workspaces
         .all()
         .iter()
-        .map(|w| format!("{} ({:?})", w.name, w.mode))
+        .map(|w| format!("{} ({})", w.name, crate::admin::mode_str(w.mode)))
         .collect();
-    tracing::info!(
-        "workbench-mcp listening on http://{addr} (connector URL: {}, workspaces: {})",
-        app.cfg.resource_url(),
-        ws.join(", ")
-    );
+    tracing::info!("listening on http://{addr}");
+    tracing::info!("connector URL  {}", app.cfg.resource_url());
+    tracing::info!("workspaces     {}", ws.join(", "));
     app.audit
         .log("start", json!({"bind": addr.to_string(), "workspaces": ws}));
     // On SIGTERM/Ctrl-C: kill every running command (its whole process

@@ -108,6 +108,7 @@ pub fn pick_workspace(c: &Caller, name: &str) -> Result<Arc<Workspace>, String> 
     let s = m.entry(sid.clone()).or_default();
     s.client_id.clone_from(&c.client_id);
     s.workspace = Some(name.to_string());
+    tracing::info!("{} works in {name}", c.client_id);
     Ok(Arc::clone(w))
 }
 
@@ -300,7 +301,16 @@ async fn process(ctx: &Caller, msg: Value) -> Option<Value> {
             Ok(json!({
                 "protocolVersion": ver,
                 "capabilities": {"tools": {"listChanged": false}},
-                "serverInfo": {"name": "workbench-mcp", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {
+                    "name": "workbench-mcp",
+                    "title": "Workbench",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "icons": [{
+                        "src": format!("{}/icon.png", app.cfg.public_origin()),
+                        "mimeType": "image/png",
+                        "sizes": ["192x192"],
+                    }],
+                },
                 "instructions": instructions(ctx),
             }))
         }
@@ -352,7 +362,7 @@ fn instructions(c: &Caller) -> String {
     let ws = match &c.ws {
         Some(w) => format!(
             "Workspace, fixed for this session: {}{}",
-            w.summary(),
+            w.describe(false),
             crate::tools::paths_rule(w)
         ),
         None => crate::tools::pick_hint(c),

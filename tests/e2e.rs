@@ -373,6 +373,14 @@ async fn full_flow() {
     // MCP handshake.
     let init = rpc(&e.app, &access, "initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}})).await;
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    let icon = init["result"]["serverInfo"]["icons"][0]["src"]
+        .as_str()
+        .unwrap();
+    assert!(icon.ends_with("/icon.png"), "{icon}");
+    let (s, h, _) = send(&e.app, req("GET", "/icon.png").body(Body::empty()).unwrap()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["content-type"], "image/png");
+    assert!(h["cache-control"].to_str().unwrap().starts_with("public"));
     let (s, _, _) = send(
         &e.app,
         req("POST", "/mcp")
@@ -399,7 +407,7 @@ async fn full_flow() {
         "tools/list {tools_bytes} bytes, {} tools; instructions {instr_bytes} bytes",
         names.len()
     );
-    assert!(tools_bytes < 7200 && instr_bytes < 600, "tools/list grew");
+    assert!(tools_bytes < 7000 && instr_bytes < 600, "tools/list grew");
 
     // Tools.
     let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
@@ -1767,7 +1775,7 @@ async fn config_changes_apply_without_restart() {
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let (txt, _) = tool(&e.app, &access, "server_info", json!({})).await;
     assert!(
-        txt.contains("@two: second") && txt.contains("echo"),
+        txt.contains("@two = ") && txt.contains(": second") && txt.contains("echo"),
         "{txt}"
     );
     let (txt, err) = tool(

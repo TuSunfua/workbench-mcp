@@ -7,8 +7,6 @@ pub mod patch;
 pub mod search;
 pub mod session;
 
-use std::fmt::Write as _;
-
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
@@ -104,7 +102,7 @@ const DEFS: &[Def] = &[
         name: "agent_context",
         write: false,
         destructive: false,
-        desc: "The owner's instruction files for your agent (CLAUDE.md, AGENTS.md, rules, skills, memory). Read once at the start and follow them.",
+        desc: "The owner's instructions for your agent (CLAUDE.md, AGENTS.md, rules, skills). Read once at the start; follow them.",
         schema: || json!({"type":"object","properties":{
             "agent":{"type":"string","description":"profile (claude, codex, gemini…); auto-detected"},
             "path":{"type":"string","description":"dir you work in"},
@@ -140,7 +138,7 @@ const DEFS: &[Def] = &[
         name: "outline",
         write: false,
         destructive: false,
-        desc: "Symbols (functions, types, classes, headings) with line numbers, for a file or every source file in a dir. Use it to read_file only the lines you need.",
+        desc: "Symbols with line numbers, for a file or a dir's source files; then read_file only the lines you need.",
         schema: || json!({"type":"object","properties":{
             "path":{"type":"string","description":"file or dir, default '.'"},
             "glob":{"type":"string","description":"filter files in a dir, e.g. '*.rs'"}}}),
@@ -203,7 +201,7 @@ const DEFS: &[Def] = &[
         name: "apply_patch",
         write: true,
         destructive: true,
-        desc: "Apply a unified diff (git diff, many files) atomically: every hunk must match or nothing is written. Adds, deletes and renames ('rename from'/'rename to' lines, as git diff -M writes) OK; no binaries.",
+        desc: "Apply a unified diff (many files) atomically: every hunk matches or nothing is written. Adds, deletes, renames (git diff -M) OK; no binaries.",
         schema: || json!({"type":"object","required":["patch"],"properties":{
             "patch":{"type":"string"},
             "dir":{"type":"string","description":"base dir, e.g. '@project'"},
@@ -214,7 +212,7 @@ const DEFS: &[Def] = &[
         name: "file_info",
         write: false,
         destructive: false,
-        desc: "Per path: sha256 (12 hex), size, mtime, or dir/missing. Check existence, or that a copy you edit elsewhere matches before apply_patch.",
+        desc: "Per path: sha256 (12 hex), size, mtime, or dir/missing.",
         schema: || json!({"type":"object","required":["paths"],"properties":{
             "paths":{"type":"array","items":{"type":"string"},"maxItems":500}}}),
     },
@@ -232,7 +230,7 @@ const DEFS: &[Def] = &[
         name: "file_op",
         write: true,
         destructive: true,
-        desc: "Move (rename), copy, delete or mkdir a file or dir. Replaces nothing unless overwrite (files only); deleting a non-empty dir needs recursive. Trees holding protected files are refused.",
+        desc: "Move, copy, delete or mkdir. Replaces nothing unless overwrite (files); a non-empty dir delete needs recursive.",
         schema: || json!({"type":"object","required":["action","path"],"properties":{
             "action":{"type":"string","enum":["move","copy","delete","mkdir"]},
             "path":{"type":"string"},
@@ -244,7 +242,7 @@ const DEFS: &[Def] = &[
         name: "run_command",
         write: false,
         destructive: true,
-        desc: "Run an allowlisted program, no shell (no pipes, globs, redirects). Returns after wait_secs; a longer command keeps running, follow up with read_output. Long output shows head+tail.",
+        desc: "Run an allowed program, no shell (no pipes, globs, redirects). Returns after wait_secs; longer runs continue, see read_output. Long output shows head+tail.",
         schema: || json!({"type":"object","required":["program"],"properties":{
             "program":{"type":"string"},
             "args":{"type":"array","items":{"type":"string"}},
@@ -406,7 +404,7 @@ pub fn pick_hint(c: &Caller) -> String {
          it stays fixed for this session:\n",
     );
     for w in &c.granted {
-        s.push_str(&w.summary());
+        s.push_str(&w.describe(false));
     }
     s
 }
@@ -415,14 +413,7 @@ fn server_info(c: &Caller) -> String {
     let Some(w) = &c.ws else {
         return pick_hint(c);
     };
-    let mut s = w.summary();
-    for p in &w.projects {
-        let _ = writeln!(s, "  @{} = {}", p.name, p.path.display());
-    }
-    s.push_str("  commands:\n");
-    for line in w.policy.describe(w.mode).lines() {
-        let _ = writeln!(s, "  {line}");
-    }
+    let mut s = w.describe(true);
     s.push_str(&paths_rule(w));
     s.push('\n');
     s.push_str(&c.app.cfg.limits.summary());
@@ -454,7 +445,7 @@ pub async fn call(caller: &Caller, name: &str, args: Value) -> (String, bool) {
             return match parse::<UseArgs>(args) {
                 Ok(a) => match crate::mcp::pick_workspace(caller, &a.name) {
                     Ok(w) => (
-                        format!("Working in {}{}", w.summary(), paths_rule(&w)),
+                        format!("Working in {}{}", w.describe(false), paths_rule(&w)),
                         false,
                     ),
                     Err(e) => (format!("error: {e}"), true),

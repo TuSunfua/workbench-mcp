@@ -307,7 +307,7 @@ fn main() -> Result<()> {
         Cmd::Lock => {
             let cfg = Config::load(&config_path)?;
             util::write_private_atomic(&server::disable_file(&cfg.server.data_dir), b"1")?;
-            println!("Locked: requests are refused and running commands stop, until `workbench-mcp unlock`.");
+            ui::note("locked: requests are refused and running commands stop, until `workbench-mcp unlock`");
             Ok(())
         }
         Cmd::Memory { cmd } => {
@@ -320,7 +320,7 @@ fn main() -> Result<()> {
             if f.exists() {
                 std::fs::remove_file(f)?;
             }
-            println!("Unlocked.");
+            ui::ok("unlocked");
             Ok(())
         }
     }
@@ -365,11 +365,11 @@ fn connectors_cmd(dd: &std::path::Path, cmd: ConnectorsCmd) -> Result<()> {
             util::write_private_atomic(&server::revoke_file(dd), lines.as_bytes())?;
             if all {
                 store.revoke_all();
-                println!("Every connector is signed out and must connect again.");
+                ui::ok("every connector is signed out and must connect again");
             } else {
                 for id in &ids {
                     if store.revoke_client(id) {
-                        println!("Signed out {id}.");
+                        ui::ok(&format!("signed out {id}"));
                     } else {
                         println!("No connector {id}; see `workbench-mcp connectors list`.");
                     }
@@ -430,7 +430,7 @@ fn memory_cmd(dir: &std::path::Path, cmd: MemoryCmd) -> Result<()> {
                     n += 1;
                 }
             }
-            println!("Cleared {n} book(s).");
+            ui::ok(&format!("cleared {n} book(s)"));
             Ok(())
         }
     }
@@ -689,9 +689,14 @@ fn set_login(cfg: &Config, login: &LoginArgs) -> Result<()> {
     };
     let auth = server::auth_file(dd);
     util::write_private_atomic(&auth, toml::to_string(&file)?.as_bytes())?;
-    println!("wrote {} (mode 600)", auth.display());
+    ui::ok(&format!("wrote {} (mode 600)", auth.display()));
     if let Some(s) = totp_secret {
-        println!("\nAdd this to your authenticator app (Google Authenticator, Aegis, 1Password…):");
+        println!(
+            "\n{}",
+            ui::bold(
+                "Add this to your authenticator app (Google Authenticator, Aegis, 1Password…):"
+            )
+        );
         println!("  secret: {s}");
         println!("  url:    {}", secrets::otpauth_url(&s, "owner"));
         println!("Keep it private. `workbench-mcp passwd` makes a new one.");

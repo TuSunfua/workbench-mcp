@@ -362,45 +362,50 @@ fn consent(
     let mut body = String::new();
     let _ = write!(
         body,
-        "<p><b>{}</b> wants access to this machine.</p>\
-         <ul><li>After approval you will be sent to: <b>{}</b></li></ul>",
+        "<p class=lead><b>{}</b> wants to work on code on this machine.</p>\
+         <p class=muted>After approval it is sent back to <b>{}</b>.</p>",
         html_escape(&app_label),
         html_escape(&host),
     );
+    if loopback {
+        body.push_str("<p class=warn>This is a local app (CLI/IDE agent). Approve only if you just started the connection yourself on that computer: any program there can listen on a localhost port.</p>");
+    }
     let all = app.workspaces.all();
-    let describe = |w: &crate::workspace::Workspace| {
-        let projects: Vec<&str> = w.projects.iter().map(|p| p.name.as_str()).collect();
+    let card = |w: &crate::workspace::Workspace, input: &str| {
+        let projects: Vec<String> = w.projects.iter().map(|p| format!("@{}", p.name)).collect();
+        let (cls, mode) = if w.writable() {
+            ("rw", "read-write")
+        } else {
+            ("ro", "read-only")
+        };
         format!(
-            "<b>{}</b> ({}): {}",
+            "<label class=ws>{input}<span><b>{}</b> <i class={cls}>{mode}</i>{}<small>{}</small></span></label>",
             html_escape(&w.name),
-            match w.mode {
-                crate::config::Mode::ReadOnly => "read-only",
-                crate::config::Mode::ReadWrite => "read-write",
-            },
-            html_escape(&projects.join(", "))
+            w.description
+                .as_deref()
+                .map(|d| format!("<small>{}</small>", html_escape(d)))
+                .unwrap_or_default(),
+            html_escape(&projects.join(" "))
         )
     };
     let mut boxes = String::new();
     if let [w] = all.as_slice() {
-        let _ = write!(body, "<p>Workspace: {}</p>", describe(w));
+        boxes.push_str("<p class=h>Workspace</p>");
+        boxes.push_str(&card(w, ""));
     } else {
-        body.push_str("<p>Workspaces this app may use (it sees nothing of the others):</p>");
+        boxes.push_str("<p class=h>Workspaces it may use <span class=muted>(it sees nothing of the others; each session picks one)</span></p>");
         for w in all.iter() {
-            let _ = write!(
-                boxes,
-                "<label><input type=checkbox name='ws_{}'{}> {}</label>",
+            let input = format!(
+                "<input type=checkbox name='ws_{}'{}>",
                 html_escape(&w.name),
                 if checked.contains(&w.name) {
                     " checked"
                 } else {
                     ""
-                },
-                describe(w)
+                }
             );
+            boxes.push_str(&card(w, &input));
         }
-    }
-    if loopback {
-        body.push_str("<p class=err>This is a local app (CLI/IDE agent). Only approve if you just started the connection yourself on that computer: any program there can listen on a localhost port.</p>");
     }
     if let Some(e) = err {
         let _ = write!(body, "<p class=err>{}</p>", html_escape(e));
@@ -420,11 +425,7 @@ fn consent(
         boxes,
         totp
     );
-    (
-        StatusCode::OK,
-        Html(page("Connect to workbench-mcp", &body)),
-    )
-        .into_response()
+    (StatusCode::OK, Html(page("Connect an agent", &body))).into_response()
 }
 
 pub async fn authorize_post(
@@ -525,6 +526,11 @@ pub async fn authorize_post(
     app.audit.log(
         "consent_approved",
         json!({ "client_id": p.client_id, "client_name": name, "workspaces": p.workspaces }),
+    );
+    tracing::info!(
+        "connected {} to {}",
+        name.as_deref().unwrap_or(&p.client_id),
+        p.workspaces.join(", ")
     );
     let iss = app.cfg.public_origin();
     let mut pairs = vec![("code", code.as_str()), ("iss", iss.as_str())];
@@ -628,15 +634,30 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content='width=device-width,initial-scale=1'>\
-         <title>{t}</title><style>\
-         body{{font:16px system-ui,sans-serif;max-width:460px;margin:40px auto;padding:0 16px;color:#222}}\
-         h1{{font-size:20px}}label{{display:block;margin:12px 0}}input{{display:block;width:100%;padding:8px;margin-top:4px;box-sizing:border-box}}\
-         input[type=checkbox]{{display:inline;width:auto;margin:0 6px 0 0}}\
-         .row{{display:flex;gap:8px;margin-top:16px}}button{{padding:10px 16px;border:0;border-radius:6px;background:#1a56db;color:#fff;font-size:15px}}\
-         button.sec{{background:#999}}.err{{color:#b00020}}\
-         @media(prefers-color-scheme:dark){{body{{background:#111;color:#eee}}input{{background:#222;color:#eee;border:1px solid #444}}}}\
-         </style></head><body><h1>{t}</h1>{b}</body></html>",
+         <link rel=icon href=/icon.png><title>{t} · Workbench</title><style>{css}</style></head>\
+         <body><main><div class=brand><img src=/icon.png alt=''><div><b>Workbench</b><span>MCP server on this machine</span></div></div>\
+         <h1>{t}</h1>{b}</main></body></html>",
         t = html_escape(title),
-        b = body
+        b = body,
+        css = PAGE_CSS
     )
 }
+
+const PAGE_CSS: &str = "\
+:root{color-scheme:light dark;--bg:#eef1f7;--card:#fff;--fg:#151a26;--mut:#5d6679;--line:#dce1eb;--acc:#2f6fed}\
+@media(prefers-color-scheme:dark){:root{--bg:#0a0d17;--card:#121726;--fg:#e9ecf3;--mut:#98a1b3;--line:#262d3f}}\
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif}\
+main{width:100%;max-width:440px;margin:24px 16px;padding:28px;background:var(--card);border:1px solid var(--line);border-radius:16px}\
+.brand{display:flex;align-items:center;gap:12px;margin-bottom:20px}.brand img{width:44px;height:44px;border-radius:11px;background:#0a0d17}\
+.brand b{display:block;font-size:17px}.brand span,.muted,small{color:var(--mut);font-size:13px}\
+h1{font-size:20px;margin:0 0 10px}p{margin:8px 0}.lead{font-size:16px}.h{margin:18px 0 6px;font-weight:600}\
+.ws{display:flex;gap:10px;align-items:flex-start;margin:8px 0;padding:10px 12px;border:1px solid var(--line);border-radius:10px}\
+.ws small{display:block}.ws i{font-style:normal;font-size:12px;padding:1px 8px;border-radius:99px;margin-left:4px}\
+.rw{background:#2f6fed22;color:var(--acc)}.ro{background:#8881;color:var(--mut)}\
+label{display:block;margin:14px 0 0;font-weight:500}\
+input{display:block;width:100%;margin-top:6px;padding:10px 12px;font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:9px}\
+input:focus{outline:2px solid var(--acc);border-color:transparent}.ws input{width:auto;margin:4px 0 0}\
+.row{display:flex;gap:10px;margin-top:20px}button{flex:1;padding:11px;font:inherit;font-weight:600;border-radius:9px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer}\
+button.sec{background:transparent;color:var(--fg);border-color:var(--line)}\
+.err,.warn{padding:9px 12px;border-radius:9px}.err{color:#d6332a;background:#d6332a14}.warn{color:#b26a00;background:#f5a62318}";

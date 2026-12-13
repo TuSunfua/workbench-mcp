@@ -39,7 +39,9 @@ impl Workspace {
     }
 
     /// A few lines for agents: name, mode, description, projects, commands.
-    pub fn summary(&self) -> String {
+    /// One block per workspace for agents: the short form names projects and
+    /// programs; the full form adds paths and allowed subcommands.
+    pub fn describe(&self, full: bool) -> String {
         let mode = crate::admin::mode_str(self.mode);
         let mut s = format!("{} ({mode})", self.name);
         if let Some(d) = &self.description {
@@ -48,6 +50,9 @@ impl Workspace {
         s.push('\n');
         for p in &self.projects {
             let _ = write!(s, "  @{}", p.name);
+            if full {
+                let _ = write!(s, " = {}", p.path.display());
+            }
             if !p.kind.is_empty() {
                 let _ = write!(s, " {}", p.kind);
             }
@@ -56,7 +61,14 @@ impl Workspace {
             }
             s.push('\n');
         }
-        let _ = writeln!(s, "  run: {}", self.policy.summary_programs(self.mode));
+        if full {
+            s.push_str("  run:\n");
+            for line in self.policy.describe(self.mode).lines() {
+                let _ = writeln!(s, "    {line}");
+            }
+        } else {
+            let _ = writeln!(s, "  run: {}", self.policy.summary_programs(self.mode));
+        }
         s
     }
 }
@@ -327,7 +339,7 @@ mod tests {
         let w = Workspaces::new(&ok, None).unwrap();
         assert_eq!(w.granted(&["x".into(), "gone".into()]).len(), 1);
         assert_eq!(w.get("x").unwrap().projects[0].kind, "rust");
-        assert!(w.get("x").unwrap().summary().contains("@a rust"));
+        assert!(w.get("x").unwrap().describe(false).contains("@a rust"));
 
         let bad = config(
             &format!(
