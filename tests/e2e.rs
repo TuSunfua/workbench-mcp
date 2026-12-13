@@ -1561,7 +1561,7 @@ async fn connectors_see_only_their_workspaces() {
     let e = setup_full(
         "[[workspace]]\nname = \"main\"\nprojects = [{ name = \"ws\", path = \"{WS}\" }]\n\
          [[workspace]]\nname = \"other\"\nmode = \"read_only\"\nprojects = [\"{TMP}/two\"]\n",
-        "",
+        "[[command]]\nprogram = \"sleep\"\nread_only = true\n",
     );
     let two = e.ws.parent().unwrap().join("two");
     std::fs::write(two.join("notes.md"), "# Two\n").unwrap();
@@ -1646,7 +1646,7 @@ async fn connectors_see_only_their_workspaces() {
             &e.app,
             &both,
             "run_command",
-            json!({"program":"git","args":["status"],"cwd":"@ws","wait_secs":0}),
+            json!({"program":"sleep","args":["1"],"cwd":"@ws","wait_secs":0}),
         )
         .await;
         let id: u64 = txt
