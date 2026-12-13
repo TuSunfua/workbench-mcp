@@ -394,7 +394,8 @@ const RECENT_CHANGES_SECS: u64 = 14 * 86_400;
 /// project changes since this caller's last session here.
 fn picked(c: &ToolCtx) -> String {
     let w = &c.ws;
-    let mut s = format!("Working in {}{}", w.describe(false), paths_rule(w));
+    let mode = crate::admin::mode_str(w.mode);
+    let mut s = format!("Using {} ({mode}). {}", w.name, paths_rule(w));
     // A caller with no earlier session here has no old notes to mislead it.
     let (since, head) = if c.cfg.memory.enabled {
         match session::last_seen(c) {
@@ -448,8 +449,6 @@ fn server_info(c: &Caller) -> String {
         return pick_hint(c);
     };
     let mut s = w.describe(true);
-    s.push_str(&paths_rule(w));
-    s.push('\n');
     s.push_str(&c.app.cfg.limits.summary());
     s.push_str("secrets (.env, keys, .git internals…) are hidden from file tools.\n");
     s

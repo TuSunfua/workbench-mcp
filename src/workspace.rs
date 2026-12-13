@@ -115,7 +115,7 @@ impl Workspace {
         if full {
             s.push_str("  run:\n");
             for line in self.policy.describe(self.mode).lines() {
-                let _ = writeln!(s, "    {line}");
+                let _ = writeln!(s, "  {line}");
             }
         } else {
             let _ = writeln!(s, "  run: {}", self.policy.summary_programs(self.mode));
@@ -267,6 +267,23 @@ struct Source {
     checked: AtomicU64,
     /// The sections a reload cannot change, to warn when they differ.
     fixed: String,
+    /// Project folders of the running config and whether each was there,
+    /// so a folder that appears or goes away is picked up without an edit.
+    folders: Mutex<(Vec<PathBuf>, Vec<bool>)>,
+}
+
+fn folders(cfg: &Config) -> (Vec<PathBuf>, Vec<bool>) {
+    let paths: Vec<PathBuf> = cfg
+        .workspaces
+        .iter()
+        .flat_map(|w| w.projects().into_iter().map(|p| p.path))
+        .collect();
+    let there = present(&paths);
+    (paths, there)
+}
+
+fn present(paths: &[PathBuf]) -> Vec<bool> {
+    paths.iter().map(|p| p.is_dir()).collect()
 }
 
 /// Everything but workspaces, commands and deny, which a reload applies.
@@ -305,6 +322,7 @@ impl Workspaces {
                 seen: Mutex::new(crate::util::mtime(p)),
                 checked: AtomicU64::new(0),
                 fixed: fixed_part(cfg),
+                folders: Mutex::new(folders(cfg)),
             }),
         })
     }
@@ -335,10 +353,13 @@ impl Workspaces {
         }
         let m = crate::util::mtime(&src.path);
         let mut seen = crate::util::lock(&src.seen);
-        if m.is_none() || m == *seen {
+        let mut dirs = crate::util::lock(&src.folders);
+        let now_there = present(&dirs.0);
+        if m.is_none() || (m == *seen && now_there == dirs.1) {
             return;
         }
         *seen = m;
+        dirs.1 = now_there;
         let res = Config::load(&src.path).and_then(|cfg| {
             let all = build(&cfg, &self.protected)?;
             Ok((cfg, all))
@@ -346,6 +367,7 @@ impl Workspaces {
         match res {
             Ok((cfg, mut all)) => {
                 warn_about(&all, &cfg.server.data_dir);
+                *dirs = folders(&cfg);
                 crate::util::lock(&self.history).note(&mut all);
                 let all: Vec<Arc<Workspace>> = all.into_iter().map(Arc::new).collect();
                 let names: Vec<&str> = all.iter().map(|w| w.name.as_str()).collect();

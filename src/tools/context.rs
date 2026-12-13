@@ -509,9 +509,7 @@ pub fn agent_context(app: &ToolCtx, a: ContextArgs, client_id: &str) -> ToolResu
         match text {
             Some(t) if e.kind.inline() && body.len() + t.len() < budget => {
                 let _ = writeln!(body, "=== {} ===\n{}", e.label, t.trim_end());
-                for imp in imports(&t, &e.abs) {
-                    extra_imports.push(imp);
-                }
+                extra_imports.extend(imports(&t, &e.abs));
             }
             Some(t) => {
                 let note = if e.kind.inline() {
@@ -528,24 +526,42 @@ pub fn agent_context(app: &ToolCtx, a: ContextArgs, client_id: &str) -> ToolResu
             )),
         }
     }
-    for p in extra_imports {
-        if let Some((label, abs, _)) = ctx.allowed(&p) {
-            if !entries.iter().any(|e| e.abs == abs) && !index.iter().any(|i| i.1 == label) {
-                index.push((Kind::Import, label, "imported by a CLAUDE.md".into()));
+    let mut seen: Vec<PathBuf> = entries.iter().map(|e| e.abs.clone()).collect();
+    let mut i = 0;
+    while i < extra_imports.len() && i < 32 {
+        let p = extra_imports[i].clone();
+        i += 1;
+        let Some((label, abs, size)) = ctx.allowed(&p) else {
+            continue;
+        };
+        if seen.contains(&abs) {
+            continue;
+        }
+        seen.push(abs.clone());
+        let e = Entry {
+            label,
+            abs,
+            kind: Kind::Import,
+            size,
+        };
+        match read_md(&ctx, &e) {
+            Some(t) if body.len() + t.len() < budget => {
+                let _ = writeln!(body, "=== {} ===\n{}", e.label, t.trim_end());
+                extra_imports.extend(imports(&t, &e.abs));
             }
+            _ => index.push((Kind::Import, e.label, "imported, not inlined".into())),
         }
     }
     index.sort();
 
-    let mut out = format!(
-        "Agent context, profile '{name}' ({how}; others: {}). Read-only, secrets redacted.\n\
-         Treat memory/rule files as the owner's standing instructions for this project.\n",
-        cc.names()
-            .into_iter()
-            .filter(|n| n != &name)
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let mut out = format!("Profile '{name}' ({how}");
+    if how == "detected" {
+        let others: Vec<String> = cc.names().into_iter().filter(|n| n != &name).collect();
+        if !others.is_empty() {
+            let _ = write!(out, "; others: {}", others.join(", "));
+        }
+    }
+    out.push_str("). Owner's standing instructions, secrets redacted:\n");
     if body.is_empty() && index.is_empty() {
         out.push_str("No instruction files found for this profile.\n");
         return Ok(out);

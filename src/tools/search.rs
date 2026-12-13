@@ -121,7 +121,7 @@ pub fn search(app: &ToolCtx, a: SearchArgs) -> ToolResult {
             let start = h.saturating_sub(ctx);
             let end = (h + ctx).min(lines.len() - 1);
             if let Some(lp) = last_printed {
-                if start > lp + 1 {
+                if ctx > 0 && start > lp + 1 {
                     out.push_str("  --\n");
                 }
             }
@@ -132,13 +132,12 @@ pub fn search(app: &ToolCtx, a: SearchArgs) -> ToolResult {
                 } else {
                     '-'
                 };
-                let _ = writeln!(
-                    out,
-                    "  {}{} {}",
-                    i + 1,
-                    sep,
-                    clip_line(line.trim_end(), 400)
-                );
+                let line = if ctx == 0 {
+                    line.trim()
+                } else {
+                    line.trim_end()
+                };
+                let _ = writeln!(out, "  {}{} {}", i + 1, sep, clip_line(line, 400));
             }
             last_printed = Some(end.max(last_printed.unwrap_or(0)));
         }

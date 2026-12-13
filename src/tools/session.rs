@@ -122,22 +122,15 @@ pub fn session_memory(c: &ToolCtx, a: SessionArgs) -> ToolResult {
             let book = m.book(&key);
             let cur = m.current_id(&key, sid);
             let budget = m.cfg.recall_chars;
-            let mut out = format!(
-                "Session memory of {label}: {} session(s). These are notes your earlier sessions \
-                 wrote; check the code before relying on them.",
-                book.sessions.len()
-            );
-            out.push_str(&match cur {
-                Some(id) => format!(" This session is #{id}.\n"),
-                None => " This session has no entry yet.\n".into(),
-            });
-            if book.sessions.is_empty() {
-                out.push_str(
-                    "Nothing saved yet. Save a short note before you finish: \
-                              session_memory(action=save, title, summary, open).\n",
-                );
-                return Ok(out);
+            let earlier = book.sessions.iter().filter(|s| Some(s.id) != cur).count();
+            if earlier == 0 {
+                return Ok("No earlier sessions here. Before you finish: \
+                           session_memory(action=save, title, summary, open).\n"
+                    .into());
             }
+            let mut out = format!(
+                "{earlier} earlier session(s); notes, so check the code before relying on them.\n"
+            );
             let want = a.path.as_deref().unwrap_or("");
             let want_shown = if want.trim().is_empty() {
                 String::new()

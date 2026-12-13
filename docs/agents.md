@@ -47,8 +47,8 @@ Inside the workspace, no project is the default.
 | `session_memory` | this connector's notes on its past sessions in this workspace: `recall`, `get`, `save`, `forget` | ✓ |
 | `list_dir` | compact tree with `depth`, `max_entries` | ✓ |
 | `find_files` | paths by glob | ✓ |
-| `search` | regex or literal in contents, `glob`, `context`, `files_only` | ✓ |
-| `outline` | functions, types, headings… with line numbers, for a file or folder | ✓ |
+| `search` | regex or literal in contents, `glob`, `context`, `files_only`; without `context`, matched lines come trimmed and without `--` separators | ✓ |
+| `outline` | functions, types, headings… with line numbers, for a file or folder; in a folder outline a `#[cfg(test)]` module is one line with its symbol count | ✓ |
 | `read_file` | a line range (`offset`/`limit`) as `N\|text`; header has `sha256` | ✓ |
 | `file_info` | sha12, size and mtime for many paths; marks dirs, missing, denied | ✓ |
 | `run_command` | run an allowlisted program; long commands continue in the background | ✓ (`read_only` rules) |
@@ -122,7 +122,7 @@ Each agent reads its instructions from different places, so the server has a **p
 
 - The profile is picked from the connecting app (OAuth client name, `clientInfo.name` at `initialize`, redirect host); unknown apps get `generic`. The agent can pass `agent="codex"` to override.
 - Files without `*` (like `CLAUDE.md`) are looked up in every folder from the root down to the agent's `path`; `path="services/api"` also returns `services/api/CLAUDE.md`.
-- Memory files and rules are returned in full; skills, agents, commands and `@import`ed files are listed with a one-line description and loaded with `file="..."`.
+- Memory files, rules and the files they `@import` are returned in full while they fit the output budget, so a `CLAUDE.md` that is only `@AGENTS.md` costs no second call. Skills, agents, commands and whatever did not fit are listed with a one-line description and loaded with `file="..."`.
 - Add agents or change profiles under `[context.profiles.<name>]` (see `config.example.toml`).
 
 Never returned: only `.md`, `.mdc` and `.cursorrules`-style files matching the profile's globs, so `~/.claude/.credentials.json`, `settings.json` (may hold env, secrets and hooks), `~/.claude.json`, history, `*.jsonl` transcripts, `~/.codex/auth.json` and `~/.gemini/oauth_creds.json` stay out. Files inside projects still go through the deny list. Secret-looking strings (`sk-ant-…`, `ghp_…`, `AKIA…`, private keys, `password: …`) are redacted as an extra layer; do not keep secrets in instruction files.

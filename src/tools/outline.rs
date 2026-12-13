@@ -144,13 +144,24 @@ fn lang_for(p: &Path) -> Option<(&'static Regex, bool)> {
 }
 
 /// Append `N sig` lines for every symbol in `text`; returns
-/// (symbols, lines in the file).
-fn outline_text(re: &Regex, code: bool, text: &str, out: &mut String) -> (usize, usize) {
-    let mut found: Vec<(usize, usize, &str)> = Vec::new();
+/// (symbols, lines in the file). With `fold`, a `#[cfg(test)]` module
+/// is one line with its symbol count.
+fn outline_text(
+    re: &Regex,
+    code: bool,
+    fold: bool,
+    text: &str,
+    out: &mut String,
+) -> (usize, usize) {
+    let mut found: Vec<(usize, usize, &str, usize)> = Vec::new();
     let mut in_fence = false;
     let mut lines = 0;
+    let mut prev = "";
+    let mut folded: Option<usize> = None;
+    let mut hidden = 0usize;
     for (i, line) in text.lines().enumerate() {
         lines = i + 1;
+        let attr = std::mem::replace(&mut prev, line.trim());
         // Markdown code fences: `# comment` inside one is not a heading.
         if !code && (line.starts_with("```") || line.starts_with("~~~")) {
             in_fence = !in_fence;
@@ -164,7 +175,20 @@ fn outline_text(re: &Regex, code: bool, text: &str, out: &mut String) -> (usize,
             .take_while(|c| c.is_whitespace())
             .map(|c| if c == '\t' { 4 } else { 1 })
             .sum();
-        found.push((i + 1, width, line.trim()));
+        if let Some(w) = folded {
+            if width > w {
+                hidden += 1;
+                if let Some(f) = found.last_mut() {
+                    f.3 += 1;
+                }
+                continue;
+            }
+            folded = None;
+        }
+        found.push((i + 1, width, line.trim(), 0));
+        if fold && attr == "#[cfg(test)]" && line.trim_start().starts_with("mod ") {
+            folded = Some(width);
+        }
     }
     // Nesting from indentation, in the file's own unit (2 or 4 spaces).
     let unit = found
@@ -174,16 +198,20 @@ fn outline_text(re: &Regex, code: bool, text: &str, out: &mut String) -> (usize,
         .min()
         .unwrap_or(4)
         .max(1);
-    for (n, width, sig) in &found {
+    for (n, width, sig, inner) in &found {
         let depth = if sig.starts_with('#') && !code {
             sig.bytes().take_while(|&b| b == b'#').count() - 1
         } else {
             (width / unit).min(4)
         };
         let sig = sig.trim_end_matches('{').trim_end();
-        let _ = writeln!(out, "{n} {}{}", "  ".repeat(depth), clip_line(sig, MAX_SIG));
+        let _ = write!(out, "{n} {}{}", "  ".repeat(depth), clip_line(sig, MAX_SIG));
+        if *inner > 0 {
+            let _ = write!(out, " ({inner} symbols)");
+        }
+        out.push('\n');
     }
-    (found.len(), lines)
+    (found.len() + hidden, lines)
 }
 
 /// Cut `s` to at most `max` bytes at a line end. Returns whether it cut.
@@ -216,7 +244,7 @@ pub fn outline(app: &ToolCtx, a: OutlineArgs) -> ToolResult {
         let text = super::fs::read_text_for_search(&app.ws.guard, file, lim.max_file_bytes)
             .ok_or_else(|| ToolError::msg("not readable here (binary, too large or hidden)"))?;
         let mut body = String::new();
-        let (n, lines) = outline_text(re, code, &text, &mut body);
+        let (n, lines) = outline_text(re, code, false, &text, &mut body);
         let mut out = format!(
             "{} ({lines} lines, {n} symbols)\n",
             app.ws.guard.display_abs(file)
@@ -258,7 +286,7 @@ pub fn outline(app: &ToolCtx, a: OutlineArgs) -> ToolResult {
             continue;
         };
         let mut body = String::new();
-        let (n, lines) = outline_text(re, code, &text, &mut body);
+        let (n, lines) = outline_text(re, code, true, &text, &mut body);
         if n == 0 {
             continue;
         }
@@ -292,8 +320,19 @@ mod tests {
     fn run(ext: &str, src: &str) -> String {
         let (re, code) = lang_for(Path::new(&format!("x.{ext}"))).unwrap();
         let mut out = String::new();
-        outline_text(re, code, src, &mut out);
+        outline_text(re, code, false, src, &mut out);
         out
+    }
+
+    #[test]
+    fn test_module_folds() {
+        let (re, code) = lang_for(Path::new("x.rs")).unwrap();
+        let src =
+            "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn b() {}\n    fn c() {}\n}\nfn d() {}\n";
+        let mut out = String::new();
+        let (n, _) = outline_text(re, code, true, src, &mut out);
+        assert_eq!(n, 5);
+        assert_eq!(out, "1 fn a() {}\n3 mod tests (2 symbols)\n7 fn d() {}\n");
     }
 
     #[test]

@@ -939,7 +939,7 @@ async fn agent_context_profiles() {
     let (_, access, _) = connect(&e, 0).await;
     let (t, err) = tool(&e.app, &access, "agent_context", json!({"path":"sub"})).await;
     assert!(!err, "{t}");
-    assert!(t.contains("profile 'claude' (detected"), "{t}");
+    assert!(t.contains("Profile 'claude' (detected"), "{t}");
     for want in [
         "Always use tabs",
         "[redacted]",
@@ -947,7 +947,7 @@ async fn agent_context_profiles() {
         "ROOTRULE",
         "SUBRULE",
         "Rust helper",
-        "docs/extra.md",
+        "=== docs/extra.md ===\nEXTRA",
     ] {
         assert!(t.contains(want), "missing {want}: {t}");
     }
@@ -1353,10 +1353,7 @@ async fn session_memory_flow() {
     // Session 1: a write is recorded automatically, then the agent saves a note.
     let s1 = init(&e, &a1).await;
     let (t, _) = stool(&e, &a1, &s1, "session_memory", json!({})).await;
-    assert!(
-        t.contains("0 session(s)") && t.contains("no entry yet"),
-        "{t}"
-    );
+    assert!(t.starts_with("No earlier sessions"), "{t}");
     let (_, err) = stool(
         &e,
         &a1,
@@ -1398,7 +1395,7 @@ async fn session_memory_flow() {
 
     let s3 = init(&e, &a2).await;
     let (t, _) = stool(&e, &a2, &s3, "session_memory", json!({})).await;
-    assert!(t.contains("0 session(s)"), "{t}");
+    assert!(t.starts_with("No earlier sessions"), "{t}");
     let (t, err) = stool(
         &e,
         &a2,
@@ -1725,7 +1722,7 @@ async fn each_session_works_in_one_workspace() {
         json!({"name":"main"}),
     )
     .await;
-    assert!(!err && txt.starts_with("Working in main"), "{txt}");
+    assert!(!err && txt.starts_with("Using main"), "{txt}");
     let (txt, err) = stool(
         &e,
         &only_main,
@@ -1790,10 +1787,7 @@ async fn each_session_works_in_one_workspace() {
     let (txt, err) = stool(&e, &both, &sid, "read_file", json!({"path":"two/notes.md"})).await;
     assert!(err && txt.contains("call use_workspace first"), "{txt}");
     let (txt, err) = stool(&e, &both, &sid, "use_workspace", json!({"name":"other"})).await;
-    assert!(
-        !err && txt.starts_with("Working in other (read_only)"),
-        "{txt}"
-    );
+    assert!(!err && txt.starts_with("Using other (read_only)"), "{txt}");
     let (txt, err) = stool(&e, &both, &sid, "use_workspace", json!({"name":"main"})).await;
     assert!(err && txt.contains("cannot switch"), "{txt}");
     let (txt, err) = stool(&e, &both, &sid, "read_file", json!({"path":"two/notes.md"})).await;
@@ -2066,4 +2060,33 @@ async fn project_and_workspace_lifecycle() {
     reload(&e, 4).await;
     let (st, _, _) = mcp_raw(&e, &access, None, hello).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn project_folder_that_goes_and_comes_back_is_picked_up() {
+    let e = setup();
+    let late = e.ws.parent().unwrap().join("late");
+    let away = e.ws.parent().unwrap().join("away");
+    std::fs::create_dir(&late).unwrap();
+    let (_, access, _) = connect(&e, 0).await;
+    let s = init(&e, &access).await;
+    let mut doc = workbench_mcp::admin::ConfigDoc::open(&e.config).unwrap();
+    doc.add_project("ws", &late, None).unwrap();
+    doc.save().unwrap();
+    reload(&e, 1).await;
+    let (txt, _) = stool(&e, &access, &s, "list_dir", json!({"depth":1})).await;
+    assert!(txt.contains(" added "), "{txt}");
+
+    // Unmounted: left out without a config edit, then back when it returns.
+    std::fs::rename(&late, &away).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (txt, _) = stool(&e, &access, &s, "list_dir", json!({"depth":1})).await;
+    assert!(
+        txt.contains(" removed ") && txt.contains("/late\n"),
+        "{txt}"
+    );
+    std::fs::rename(&away, &late).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (txt, _) = stool(&e, &access, &s, "list_dir", json!({"depth":1})).await;
+    assert!(txt.contains(" added "), "{txt}");
 }

@@ -714,7 +714,7 @@ fn set_login(cfg: &Config, login: &LoginArgs) -> Result<()> {
     if let Some(s) = totp_secret {
         let url = secrets::otpauth_url(&s);
         println!(
-            "\n{}",
+            "\n{}\n",
             ui::bold("Add it to your authenticator app: scan the code or type the secret.")
         );
         if let Some(code) = ui::qr(&url, "  ") {

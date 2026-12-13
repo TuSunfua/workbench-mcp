@@ -20,7 +20,7 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 | `admin.rs` | `ConfigDoc`: config edits for the CLI with `toml_edit` (comments kept), validated before an atomic save |
 | `ui.rs` | CLI bold/dim (tty only, `NO_COLOR`), plain status lines and `note:`, log format |
 | `config.rs` | TOML config, validation, machine-sized limits, command layering |
-| `workspace.rs` | `Workspace` (canonical projects with kind, `CommandPolicy`, `PathGuard`, `describe`) and `Workspaces` (a swappable snapshot, reloaded when the config file changes) |
+| `workspace.rs` | `Workspace` (canonical projects with kind, `CommandPolicy`, `PathGuard`, `describe`) and `Workspaces` (a swappable snapshot, reloaded when the config file changes or a project folder appears or goes away) |
 | `server.rs` | shared state (`App`), router, icons, guard middleware, security headers, graceful shutdown, `auth.toml` reload on change |
 | `mcp.rs` | MCP Streamable HTTP: every `POST /mcp` carries JSON-RPC and gets `application/json` (no SSE). Each request's token yields its grant (401 if none of its workspaces exist any more). `initialize` returns an `Mcp-Session-Id` bound to the OAuth client, which also holds the session's workspace; `DELETE /mcp` ends it. `serverInfo` carries a title and icon. Protocols `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` |
 | `oauth/` | authorization server (`mod.rs`), client and token store with hashed tokens (`store.rs`), owner password and TOTP (`secrets.rs`) |
@@ -34,7 +34,7 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 
 ## Workspaces, grants and sessions
 
-- Config: workspaces → projects. Projects are known by path; projects of one workspace never overlap. One folder may sit in several workspaces, each with its own mode and commands. A project whose folder is missing (deleted, drive not mounted) is left out with a warning instead of stopping every workspace.
+- Config: workspaces → projects. Projects are known by path; projects of one workspace never overlap. One folder may sit in several workspaces, each with its own mode and commands. A project whose folder is missing (deleted, drive not mounted) is left out with a warning instead of stopping every workspace, and comes back on its own: the server also reloads when a configured project folder appears or goes away, so mounting a drive needs no config edit or restart.
 - `Workspaces` holds an `Arc` snapshot behind a `RwLock`. At most once a second a request, and every 2 s a background tick, checks the config file's mtime; on change it loads and validates the file and swaps the snapshot. A broken file keeps the old snapshot and logs a warning; changes outside workspaces, commands, `[deny]` and `[limits]` are logged as needing a restart. A call keeps the `Arc<Workspace>` it started with; a running job re-checks its rules every second (see Commands).
 - Approval: the owner ticks workspaces on `/authorize`; the grant is stored on the code, refresh and access records of that token family as keys `name@id`. The page names its inputs by key too, so a workspace replaced after the page was shown is not granted.
 
