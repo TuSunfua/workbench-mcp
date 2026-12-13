@@ -699,18 +699,15 @@ fn set_login(cfg: &Config, login: &LoginArgs) -> Result<()> {
     util::write_private_atomic(&auth, toml::to_string(&file)?.as_bytes())?;
     ui::ok(&format!("wrote {} (mode 600)", auth.display()));
     if let Some(s) = totp_secret {
+        let url = secrets::otpauth_url(&s);
         println!(
             "\n{}",
-            ui::bold(
-                "Add this to your authenticator app (Google Authenticator, Aegis, 1Password…):"
-            )
+            ui::bold("Add it to your authenticator app: scan the code or type the secret.")
         );
-        let url = secrets::otpauth_url(&s, "owner");
-        if let Some(code) = ui::qr(&url) {
-            println!("Scan this QR code, or enter the secret by hand:\n{code}");
+        if let Some(code) = ui::qr(&url, "  ") {
+            println!("{code}");
         }
-        println!("  secret: {s}");
-        println!("  url:    {url}");
+        println!("  secret: {s}\n  url:    {url}\n");
         println!("Keep it private. `workbench-mcp passwd` makes a new one.");
     }
     Ok(())

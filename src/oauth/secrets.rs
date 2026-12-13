@@ -182,12 +182,10 @@ pub fn base32_decode(s: &str) -> Option<Vec<u8>> {
     }
 }
 
-pub fn otpauth_url(secret_b32: &str, account: &str) -> String {
-    format!(
-        "otpauth://totp/workbench-mcp:{}?secret={}&issuer=workbench-mcp",
-        url::form_urlencoded::byte_serialize(account.as_bytes()).collect::<String>(),
-        secret_b32
-    )
+/// The key URI an authenticator app reads. Defaults (SHA1, 6 digits, 30 s)
+/// and the issuer are left out so the QR code stays small.
+pub fn otpauth_url(secret_b32: &str) -> String {
+    format!("otpauth://totp/workbench-mcp?secret={secret_b32}")
 }
 
 #[cfg(test)]
