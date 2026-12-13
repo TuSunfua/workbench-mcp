@@ -9,6 +9,15 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 /// Lock a mutex, recovering from poisoning: one panicking request must not stop the server.
+/// Serde default for a path argument: the current project.
+pub fn dot() -> String {
+    ".".into()
+}
+
+pub fn mtime(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }

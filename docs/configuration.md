@@ -1,11 +1,11 @@
 # Configuration
 
-File: `~/.config/workbench-mcp/config.toml` (or `-c`, or `WORKBENCH_MCP_CONFIG`). Every option is shown in [`config.example.toml`](../config.example.toml). After a change, run `workbench-mcp check` and restart the server. No secret goes in this file.
+File: `~/.config/workbench-mcp/config.toml` (or `-c`, or `WORKBENCH_MCP_CONFIG`). Every option is shown in [`config.example.toml`](../config.example.toml). Edit it with the CLI (below) or by hand. A running server reloads workspaces, commands, `[deny]` and `[limits]` within a second of the file changing; other sections need a restart, and the log says so. An invalid file is ignored with a warning and the running config stays. No secret goes in this file.
 
 | Section | Purpose |
 |---|---|
-| `[server]` | `public_url`, `bind` (default `127.0.0.1:8787`), `data_dir`, `mode` (default for workspaces, `read_only`), `allowed_origins` (default `["https://claude.ai"]`) |
-| `[[workspace]]` | `name`, `mode`, `projects`, `exclude_commands`, `[[workspace.command]]` |
+| `[server]` | `public_url`, `bind` (default `127.0.0.1:8787`), `data_dir`, `allowed_origins` (default `["https://claude.ai"]`) |
+| `[[workspace]]` | `name`, `description`, `mode`, `projects`, `exclude_commands`, `[[workspace.command]]` |
 | `[[command]]` | shared command rules, see [commands.md](commands.md) |
 | `[limits]` | output, timeouts, command wait, concurrency, memory caps (`0` = sized from the machine) |
 | `[deny]` | `extra`: more globs file tools never read or write |
@@ -21,6 +21,7 @@ File: `~/.config/workbench-mcp/config.toml` (or `-c`, or `WORKBENCH_MCP_CONFIG`)
 |---|---|
 | `/mcp` | the MCP endpoint: the connector URL agents add |
 | `/healthz` | liveness, prints `ok` |
+| `/icon.png`, `/logo.png`, `/favicon.ico` | the icon clients show for the connector (`serverInfo.icons`) and the approval page |
 | `/authorize`, `/token`, `/register` | OAuth |
 | `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` | OAuth discovery |
 
@@ -31,10 +32,11 @@ File: `~/.config/workbench-mcp/config.toml` (or `-c`, or `WORKBENCH_MCP_CONFIG`)
 ```toml
 [[workspace]]
 name = "personal"            # letters, digits, - _ . ; at most 40
-mode = "read_write"          # optional; default server.mode
+description = "Side projects" # optional, at most 200 chars; shown to agents
+mode = "read_write"          # optional; default read_only
 projects = [
   "~/code/api",              # named "api" (last folder)
-  { name = "site", path = "~/code/web" },
+  { name = "site", path = "~/code/web", description = "Next.js storefront" },
 ]
 exclude_commands = ["cargo"] # optional
 
@@ -44,11 +46,28 @@ subcommands = ["test"]
 ```
 
 - A project is a folder agents may work in. Paths are absolute (or `~`), never `/`.
-- Project names are unique across all workspaces, so `@name/path` is unambiguous everywhere.
-- Every workspace needs at least one project.
+- Every workspace needs at least one project. Project names are unique inside a workspace; the same folder may be in several workspaces (for example read-write in one, read-only in another).
+- Projects of one workspace may not overlap (one inside another), so every path resolves to one project.
 - A connector gets the workspaces ticked when the owner approved it. With only one workspace, it is granted without asking. Change a grant by revoking the connector (`workbench-mcp connectors revoke <id>`) and connecting again.
-- Projects may not overlap (one inside another, in any workspace), so every file has exactly one project and one workspace.
-- Old form: `[[workspace]]` entries with only `name` and `path` are read as one workspace named `default` whose projects are those folders. Mixing old and new entries is an error.
+- Each agent session works in one workspace. With one granted it is picked at once; with several, the agent's first call is `use_workspace`, and the pick holds until the session ends. Agents see the workspace's description, its projects (with a detected kind such as `rust` or `node` and their description) and the programs they may run, so they need not explore first.
+- Session memory is kept per workspace.
+
+## Editing from the CLI
+
+Each command validates the whole file before saving and keeps comments and layout. A running server picks the change up.
+
+| Command | Does |
+|---|---|
+| `workbench-mcp workspace list` / `show <name>` | workspaces, projects, commands (`show`: subcommands and limits too) |
+| `workspace add <name> [--mode rw] [--description …] [--project PATH]…` | new workspace |
+| `workspace set <name> [--mode] [--description ""] [--rename NEW]` | change it; connectors granted the old name must reconnect after a rename |
+| `workspace remove <name>` | remove it |
+| `project add <ws> <path> [--name] [--description]` | add a folder; the name defaults to the last folder |
+| `project set <ws> <name> [--description] [--rename]`, `project remove <ws> <name>` | change or remove |
+| `command add <program> [-w ws] [--sub a,b] [--deny ARG] [--read-only] [--timeout S] [--env K=V] [--pass-env NAME] [--path]` | allow a program in one workspace, or in all without `-w`; replaces a rule for the same program there |
+| `command remove <program> [-w ws]` | stop allowing it there; if shared or standard rules still allow it in that workspace, adds it to `exclude_commands` |
+
+`--mode` takes `read_only`/`ro` or `read_write`/`rw`.
 
 ## Limits
 

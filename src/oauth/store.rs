@@ -21,8 +21,7 @@ struct RefreshRec {
     client_id: String,
     family: String,
     scope: String,
-    /// Workspaces the owner granted at approval; empty for tokens issued
-    /// before workspaces existed, which must connect again.
+    /// Workspaces the owner granted at approval; never empty for a usable token.
     #[serde(default)]
     workspaces: Vec<String>,
     expires_at: u64,
@@ -430,7 +429,7 @@ impl Store {
         }
         if rec.workspaces.is_empty() {
             return Err(GrantError::InvalidGrant(
-                "approved before workspaces existed; connect again",
+                "no workspace granted; connect again",
             ));
         }
         if let Some(r) = g.p.refresh.get_mut(&h) {

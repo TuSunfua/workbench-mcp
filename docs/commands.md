@@ -1,6 +1,6 @@
 # Command allowlist
 
-`run_command` runs only programs allowed in the workspace that holds its working directory (`cwd`, default the single project or `@project`). Anything else the agent needs from the shell, it asks the owner to run, as one command with one line on why.
+`run_command` runs only programs allowed in the session's workspace, in a project folder (`cwd`, default the single project or `@project`). Anything else the agent needs from the shell, it asks the owner to run, as one command with one line on why.
 
 ## Layers
 
@@ -10,7 +10,7 @@ The rules in effect for a workspace are built in this order:
 2. **Shared rules**: top-level `[[command]]` in the config.
 3. **Workspace rules**: `[[workspace.command]]` under that workspace.
 
-A layer that has any rule for a program replaces every rule for that program from the layers below. Then `exclude_commands = ["git", …]` removes programs. `workbench-mcp check` and the agent's `server_info` print the result per workspace.
+A layer that has any rule for a program replaces every rule for that program from the layers below. Then `exclude_commands = ["git", …]` removes programs. `workbench-mcp check` and the agent's `server_info` print the result per workspace. `workbench-mcp command add|remove` edits these layers without opening the file; a running server applies it.
 
 ```toml
 [[command]]                 # shared: every workspace gets npm test/run

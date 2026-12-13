@@ -197,13 +197,9 @@ fn cut_at_line(s: &mut String, max: usize) -> bool {
     true
 }
 
-fn d_dot() -> String {
-    ".".into()
-}
-
 #[derive(Deserialize)]
 pub struct OutlineArgs {
-    #[serde(default = "d_dot")]
+    #[serde(default = "crate::util::dot")]
     path: String,
     #[serde(default)]
     glob: Option<String>,

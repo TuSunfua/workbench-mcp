@@ -5,9 +5,9 @@ One binary, one process, one owner. Rust 2021 (MSRV 1.88), tokio and axum; the M
 ## Request flow
 
 ```
-HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(ToolCtx) ─> tool ─> View.guard / workspace policy
-         Host/Origin check,     │        token → grant,     │
-         kill switch, headers   │        View, session id   ├─ file tools: blocking pool, max_concurrent_tools
+HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Caller) ─> ToolCtx ─> tool ─> ws.guard / ws.policy
+         Host/Origin check,     │        token → grant,         │
+         kill switch, headers   │        session → workspace    ├─ file tools: blocking pool, max_concurrent_tools
                                 └─> oauth (/authorize,      └─ run_command/read_output: async, command slots
                                     /token, /register, metadata)
 ```
@@ -16,13 +16,15 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Too
 
 | Module | Role |
 |---|---|
-| `main.rs` | CLI: `init`, `serve`, `check`, `passwd`, `connectors list\|revoke`, `lock`, `unlock`, `memory` |
-| `config.rs` | TOML config, validation, machine-sized limits, command layering, the starter config |
-| `workspace.rs` | `Workspaces` (all configured, canonical projects, per-workspace `CommandPolicy`) and `View` (one grant) |
-| `server.rs` | shared state (`App`), router, guard middleware, security headers, graceful shutdown, `auth.toml` reload on change |
-| `mcp.rs` | MCP Streamable HTTP: every `POST /mcp` carries JSON-RPC and gets `application/json` (no SSE). each request's token yields its grant and `View` (401 if none of its workspaces exist any more); `initialize` returns an `Mcp-Session-Id` bound to the OAuth client; `DELETE /mcp` ends it. Protocols `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` |
+| `main.rs` | CLI: `init`, `serve`, `check`, `workspace`, `project`, `command`, `passwd`, `connectors list\|revoke`, `lock`, `unlock`, `memory` |
+| `admin.rs` | `ConfigDoc`: config edits for the CLI with `toml_edit` (comments kept), validated before an atomic save |
+| `ui.rs` | CLI colours (tty only, `NO_COLOR`), `✓`/`!` lines, log format |
+| `config.rs` | TOML config, validation, machine-sized limits, command layering |
+| `workspace.rs` | `Workspace` (canonical projects with kind, `CommandPolicy`, `PathGuard`, `describe`) and `Workspaces` (a swappable snapshot, reloaded when the config file changes) |
+| `server.rs` | shared state (`App`), router, icons, guard middleware, security headers, graceful shutdown, `auth.toml` reload on change |
+| `mcp.rs` | MCP Streamable HTTP: every `POST /mcp` carries JSON-RPC and gets `application/json` (no SSE). Each request's token yields its grant (401 if none of its workspaces exist any more). `initialize` returns an `Mcp-Session-Id` bound to the OAuth client, which also holds the session's workspace; `DELETE /mcp` ends it. `serverInfo` carries a title and icon. Protocols `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` |
 | `oauth/` | authorization server (`mod.rs`), client and token store with hashed tokens (`store.rs`), owner password and TOTP (`secrets.rs`) |
-| `policy/path.rs` | `PathGuard`: confines paths to a view's projects, applies the deny list, `check_write`, `check_arg_path` |
+| `policy/path.rs` | `PathGuard`: confines paths to one workspace's projects, applies the deny list, `check_write`, `check_arg_path` |
 | `policy/command.rs` | command allowlist and argument matching |
 | `tools/` | tool schemas and dispatch (`mod.rs`), file tools (`fs.rs`), `search.rs`, `outline.rs`, `patch.rs` (`apply_patch`), `fs.rs` also has `file_info`, `fileop.rs`, `exec.rs` (commands), `context.rs` (`agent_context`), `session.rs` (`session_memory`) |
 | `memory.rs` | per-connector session books |
@@ -30,23 +32,22 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Too
 | `ratelimit.rs` | fixed-window rate limits (single user, so global windows suffice) |
 | `util.rs` | atomic private writes, randomness, small helpers |
 
-## Workspaces, grants and views
+## Workspaces, grants and sessions
 
-- Config: workspaces → projects. Project names are unique globally; projects never overlap, so a path has one project and one workspace.
-- Approval: the owner ticks workspaces on `/authorize`; the grant (names) is stored on the code, refresh and access records of that token family. Tokens without a grant (from before workspaces) cannot refresh; the agent reconnects.
-- Request: `mcp::handle` turns the token's grant into an `Arc<View>` via `Workspaces::view` (cached per sorted name list) and builds `ToolCtx {app, view, client_id, family, sid}`. Tools only ever see `view.guard`.
-- `PathGuard` roots are the view's projects, each tagged with its workspace index. `check_write(root)` refuses read-only workspaces; `check_arg_path(cwd, arg)` keeps command arguments in the cwd's workspace.
-- `run_command`: resolve `cwd` → its workspace → that workspace's `CommandPolicy` and mode → argument paths. One allowlist per workspace, built by `config::effective_commands` (standard set, shared rules, workspace rules; later layers replace a program's rules; then `exclude_commands`).
-- Tool listing: write tools appear if any granted workspace is `read_write`; command tools if any allows a program.
-- No tool switches workspace: a connector uses all granted workspaces at once and the path says which.
-
+- Config: workspaces → projects. Project names are unique per workspace; projects of one workspace never overlap. One folder may sit in several workspaces, each with its own mode and commands.
+- `Workspaces` holds an `Arc` snapshot behind a `RwLock`. At most once a second a request checks the config file's mtime; on change it loads and validates the file and swaps the snapshot. A broken file keeps the old snapshot and logs a warning; changes outside workspaces, commands, `[deny]` and `[limits]` are logged as needing a restart. Running jobs and calls keep the `Arc<Workspace>` they started with.
+- Approval: the owner ticks workspaces on `/authorize`; the grant (names) is stored on the code, refresh and access records of that token family.
+- Request: `mcp::handle` builds a `Caller` (granted workspaces from the current snapshot, session id, the session's workspace if picked). With one granted workspace it is the session's at once. With several, only `server_info` and `use_workspace` work until the agent picks; the pick is stored on the MCP session and cannot change (a new session picks again). A pick that is no longer granted is dropped. Picks live in memory, so after a restart the agent picks again.
+- `tools::call` then builds `ToolCtx {app, ws, client_id, family, sid}`. Tools only see `ws.guard` and `ws.policy`.
+- Tool listing: write tools appear if a granted workspace (or the picked one) is `read_write`; command tools if one allows a program; `use_workspace` only with several granted.
+- `initialize` instructions name the workspace (description, projects with kind and description, programs), or list the granted ones and ask for a pick, so the agent starts without exploring.
 ## Paths
 
 - `@name/...` picks a project; an absolute path must already be inside one.
 - No project is the default. With one, a relative path is under it. With several, it goes to the one where it exists (for a new path, the deepest existing ancestor); otherwise `PathError::PickRoot` lists the names.
 - `..` is resolved lexically, then the result is canonicalized and must still be inside a project; for a new path the nearest existing ancestor is canonicalized.
 - Deny globs are checked against the requested and the resolved path. The data dir and config file are always protected.
-- `tools::Scope` covers every project of the view when a listing or search has no path. With several projects, output paths are `@name/rel`.
+- `tools::Scope` covers every project of the workspace when a listing or search has no path. With several projects, output paths are `@name/rel`.
 
 ## Commands (`tools/exec.rs`)
 
@@ -56,7 +57,7 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Too
 - A job is owned by the token family that started it; `read_output` only finds its own.
 - `Jobs` keeps every running job and the newest finished ones, within a byte cap; the oldest finished jobs are dropped first.
 - The `GroupGuard` drops before the `Child`, so the leader is not yet reaped and its group id cannot be reused when the group is killed.
-- Long output is shown as head + tail; `read_output` pages the rest.
+- Output is cleaned of terminal escapes and carriage-return redraws (progress bars) before it is shown or paged. Long output is shown as head + tail; `read_output` pages the rest, and with no id lists the family's recent jobs.
 
 ## `apply_patch`
 
@@ -72,7 +73,7 @@ Line-based patterns per language: fast, no parser per language, good enough to n
 
 ## Session memory (`memory.rs`)
 
-- **Isolated:** the server picks the book from the OAuth token (per client, or per agent profile with `scope = "agent"`), never the agent.
+- **Isolated:** the server picks the book from the OAuth token (per client, or per agent profile with `scope = "agent"`) and the session's workspace, never the agent.
 - **Small:** a session is a title, a short summary, open items and file paths. No transcripts, no file contents. Recall is one line per session.
 - **Safe:** text is length-capped, control characters stripped and secrets redacted before storing; files are 0600 in a 0700 folder; old sessions are pruned.
 - No in-memory cache: every change reads, edits and atomically rewrites the book under one lock, so `workbench-mcp memory clear` works while the server runs. Reads are recorded at most once a minute to avoid an fsync per read.

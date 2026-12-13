@@ -8,7 +8,7 @@ Agent ──HTTPS──> Cloudflare ──tunnel──> cloudflared ──> 127.
 
 - **Secure:** built-in OAuth 2.1. You approve each connection with your password and a TOTP code on the server's own page, and pick which workspaces it may use. No secret ever passes through a chat.
 - **Safe:** file tools stay inside the granted projects; `..`, escaping symlinks, `.env`, keys and `.git` internals are blocked. Commands run without a shell, from a per-workspace allowlist, with a timeout. Read-only by default, with a kill switch and an audit log.
-- **Token-efficient:** line-range reads, outlines, grouped search, exact-string edits or one diff for many files, head + tail of long output, short tool descriptions (~7 KB for 15 tools).
+- **Token-efficient:** line-range reads, outlines, grouped search, exact-string edits or one diff for many files, head + tail of long output, short tool descriptions (under 7 KB for 15 tools), terminal noise stripped from command output.
 - **Fast and small:** ~5 MB binary, ~7 MB RAM when idle.
 
 Linux only (x86_64, ARM64). Docker works anywhere.
@@ -27,28 +27,32 @@ workbench-mcp serve
 
 ## Workspaces and projects
 
-A **project** is a folder an agent may work in. A **workspace** groups projects with one mode (`read_only` / `read_write`) and one command allowlist. When you approve a connector you tick the workspaces it may use; it never sees the others. Inside its workspaces an agent may use every project at once, addressing files as `@project/path`.
+A **project** is a folder an agent may work in. A **workspace** groups projects with one mode (`read_only` / `read_write`), one command allowlist and a short description. When you approve a connector you tick the workspaces it may use; it never sees the others. Each agent session then works in **one** workspace, fixed for the session: picked at once if only one is granted, otherwise by the agent's first call. Inside it, files are `@project/path`. The same folder may be in several workspaces.
 
 ```toml
 [[workspace]]
 name = "personal"
+description = "Side projects"
 mode = "read_write"
-projects = ["~/code/api", "~/code/web"]
+projects = ["~/code/api", { name = "web", path = "~/code/web", description = "Next.js site" }]
 
 [[workspace]]
 name = "client"
 projects = [{ name = "client-app", path = "~/work/app" }]
 ```
 
-Every workspace starts with the standard git rules; add or remove programs per workspace. Details: [docs/configuration.md](docs/configuration.md), [docs/commands.md](docs/commands.md).
+Every workspace starts with the standard git rules; add or remove programs per workspace. Edit all of this with `workbench-mcp workspace|project|command …` instead of the file if you like; a running server applies changes without a restart. Details: [docs/configuration.md](docs/configuration.md), [docs/commands.md](docs/commands.md).
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `workbench-mcp init` | first setup: write the config (`--public-url`, `--workspace`, `--project`), set password and TOTP |
+| `workbench-mcp init` | first setup: write the config (`--public-url`, `--workspace`, `--mode`, `--project`), set password and TOTP |
 | `workbench-mcp serve` | run the server in the foreground |
 | `workbench-mcp check` | validate the config; print the connector URL, workspaces, commands, limits |
+| `workbench-mcp workspace …` | `list`, `show`, `add`, `set` (mode, description, rename), `remove` |
+| `workbench-mcp project …` | `add`, `set`, `remove` a workspace's folders |
+| `workbench-mcp command …` | `add` / `remove` an allowed program, in one workspace (`-w`) or all |
 | `workbench-mcp passwd` | new password and TOTP secret |
 | `workbench-mcp connectors list` | connected agents with their id and workspaces |
 | `workbench-mcp connectors revoke <id>…` | sign out some connectors, or every one with `--all` |

@@ -2,7 +2,7 @@
 
 ## Connecting
 
-The connector URL is `<public_url>/mcp`, e.g. `https://workbench.your-domain.com/mcp`. Any MCP client that speaks Streamable HTTP with OAuth 2.1 works; nothing needs a client ID or secret. On connect, the server's "Connect to workbench-mcp" page opens: tick the workspaces this connector may use, enter your password and TOTP code, **Approve**.
+The connector URL is `<public_url>/mcp`, e.g. `https://workbench.your-domain.com/mcp`. Any MCP client that speaks Streamable HTTP with OAuth 2.1 works; nothing needs a client ID or secret. On connect, the server's "Connect an agent" page opens: tick the workspaces this connector may use, enter your password and TOTP code, **Approve**. Clients that show server icons display the Workbench logo (`serverInfo.icons`).
 
 | Agent | How |
 |---|---|
@@ -18,24 +18,33 @@ You still approve every connection. A client's name is self-asserted, and any pr
 
 To change what a connector may see: `workbench-mcp connectors revoke <id>`, then connect again and tick other workspaces.
 
+## One workspace per session
+
+A connector is granted one or more workspaces. Each agent session works in exactly one:
+
+- One granted: it is the session's at once, and `initialize` instructions describe it (description, projects with kind and description, programs it may run).
+- Several: the instructions list them and the agent calls `use_workspace {name}` first, picking from the owner's prompt. Until then other tools return the same list. The pick is fixed: picking another returns an error, and a new session picks again. This keeps the agent from weighing workspaces or commands on every call.
+- After a server restart the agent picks again; a removed or no longer granted workspace must be picked anew.
+
 ## Paths
 
-A connector sees the projects of its granted workspaces, all at once. No project is the default.
+Inside the workspace, no project is the default.
 
 - `@project/some/path` picks a project. An absolute path belongs to the project that contains it.
-- With one project in view, relative paths are under it and output paths are plain.
+- With one project, relative paths are under it and output paths are plain.
 - With several, a relative path goes to the one project where it exists (a new file: where its parent folder exists); if several fit or none, the error lists `@a, @b` to pick from. Every output path is `@project/...`, so it can be passed back unchanged.
 - `list_dir`, `search`, `find_files`, `outline` and `agent_context` cover every project when no path is given.
 - Writes into a `read_only` workspace fail with `workspace 'x' is read-only`.
-- `run_command`'s `cwd` picks the workspace whose command rules apply. Path arguments must stay in that workspace's projects. There is no "switch workspace" tool: the agent works wherever the owner's prompt points, and the path says where.
+- `run_command` uses the workspace's command rules; path arguments must stay in its projects. A refusal says what is allowed (programs, subcommands) and whether the command needs a `read_write` workspace.
 
 ## Tools
 
 | Tool | What it does | read_only |
 |---|---|---|
-| `server_info` | granted workspaces with mode, projects and allowed commands; limits | ✓ |
+| `server_info` | the session's workspace: projects with paths, mode, allowed commands with subcommands; limits | ✓ |
+| `use_workspace` | pick the session's workspace (listed only when several are granted) | ✓ |
 | `agent_context` | the connected agent's instruction files (AGENTS.md, CLAUDE.md, rules, skills, memory) | ✓ |
-| `session_memory` | this connector's notes on its past sessions: `recall`, `get`, `save`, `forget` | ✓ |
+| `session_memory` | this connector's notes on its past sessions in this workspace: `recall`, `get`, `save`, `forget` | ✓ |
 | `list_dir` | compact tree with `depth`, `max_entries` | ✓ |
 | `find_files` | paths by glob | ✓ |
 | `search` | regex or literal in contents, `glob`, `context`, `files_only` | ✓ |
@@ -43,13 +52,13 @@ A connector sees the projects of its granted workspaces, all at once. No project
 | `read_file` | a line range (`offset`/`limit`) as `N\|text`; header has `sha256` | ✓ |
 | `file_info` | sha12, size and mtime for many paths; marks dirs, missing, denied | ✓ |
 | `run_command` | run an allowlisted program; long commands continue in the background | ✓ (`read_only` rules) |
-| `read_output` | wait for, stop or page a command's output | ✓ |
+| `read_output` | wait for, stop or page a command's output; with no id, list recent commands | ✓ |
 | `edit_file` | replace exact strings in one file, atomically; `expect_sha256` | ✗ |
 | `apply_patch` | multi-file unified diff (create, edit, delete, rename), all or nothing, `dry_run` | ✗ |
 | `write_file` | create a file; overwrite only with `overwrite=true` | ✗ |
 | `file_op` | `move`, `copy`, `delete`, `mkdir` for files and folders | ✗ |
 
-Write tools are listed only if a granted workspace is `read_write`; `run_command` and `read_output` only if a granted workspace allows a program. Descriptions and instructions are English and short because the agent pays for them every turn: `tools/list` ~7 KB, instructions ~0.5 KB, enforced by an e2e test.
+Write tools are listed only if the workspace (before a pick: any granted one) is `read_write`; `run_command` and `read_output` only if it allows a program. Descriptions and instructions are English and short because the agent pays for them every turn: `tools/list` under 7 KB, instructions under 0.6 KB, enforced by an e2e test.
 
 ### Why tools that look alike are all kept
 
@@ -70,7 +79,8 @@ Each pair below overlaps a little, but each side is cheaper or safer in its own 
 
 - Several commands run at once (1 per CPU, 4–16); extra ones wait up to 60 s for a slot.
 - A `run_command` call waits up to `command_wait_secs` (50 s). Sooner: the result. Longer: the output so far and an `id`, and the command **keeps running**.
-- `read_output id=N` waits again and returns the result; `stop=true` stops it; `offset`/`limit` page the output. Only the connection that started a command can read it.
+- `read_output id=N` waits again and returns the result; `stop=true` stops it; `offset`/`limit` page the output. `read_output` with no id lists recent commands, so an agent whose call was cut before it saw the id can find it. Only the connection that started a command can read it.
+- Output is stripped of colour codes and progress-bar redraws, which cost tokens and carry nothing.
 - Why: Cloudflare cuts a response after 100 s and many clients give up after 60 s. A command runs until it ends or hits `timeout_secs` (default 300 s, max 3600 s), even if the connection drops.
 
 ## When a command is refused
@@ -128,7 +138,7 @@ On `initialize` the server hands out an `Mcp-Session-Id` bound to the OAuth clie
 It saves tokens because it keeps no transcripts or file contents, only the agent's own summary, and recall is a compact list.
 
 Safety:
-- **Isolated:** the server picks the book from the OAuth token; an agent cannot choose another connector's book. A session id sent with another client's token gets `404`. `scope = "client"` (default) gives each connector its own book; `scope = "agent"` lets apps with the same profile (e.g. Claude Code and claude.ai) share one.
+- **Isolated:** the server picks the book from the OAuth token and the session's workspace; an agent cannot choose another connector's book, and notes from one workspace never show in another. A session id sent with another client's token gets `404`. `scope = "client"` (default) gives each connector its own book; `scope = "agent"` lets apps with the same profile (e.g. Claude Code and claude.ai) share one.
 - **No secrets:** length caps, control characters stripped, secret-looking strings redacted; file contents and command arguments are never stored.
 - **Private storage:** `data_dir/memory/<hash>.json`, mode 0600 in a 0700 folder, named by hash, inside the data dir that file tools cannot reach.
 - **Bounded:** at most 50 sessions per book; sessions untouched for 90 days are removed (`[memory]`).

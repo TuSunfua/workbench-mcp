@@ -117,7 +117,7 @@ impl Workspaces {
             protected,
             source: config_path.map(|p| Source {
                 path: p.to_path_buf(),
-                seen: Mutex::new(mtime(p)),
+                seen: Mutex::new(crate::util::mtime(p)),
                 checked: AtomicU64::new(0),
                 fixed: fixed_part(cfg),
             }),
@@ -148,7 +148,7 @@ impl Workspaces {
         if src.checked.swap(now, Ordering::Relaxed) == now {
             return;
         }
-        let m = mtime(&src.path);
+        let m = crate::util::mtime(&src.path);
         let mut seen = crate::util::lock(&src.seen);
         if m.is_none() || m == *seen {
             return;
@@ -173,10 +173,6 @@ impl Workspaces {
             Err(e) => tracing::warn!("config not reloaded, keeping the running one: {e:#}"),
         }
     }
-}
-
-fn mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
 fn build(cfg: &Config, protected: &[PathBuf]) -> anyhow::Result<Vec<Arc<Workspace>>> {

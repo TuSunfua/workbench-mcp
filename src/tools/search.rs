@@ -9,14 +9,10 @@ use super::ToolCtx;
 use super::{ToolError, ToolResult};
 use crate::util::clip_line;
 
-fn d_dot() -> String {
-    ".".into()
-}
-
 #[derive(Deserialize)]
 pub struct SearchArgs {
     pattern: String,
-    #[serde(default = "d_dot")]
+    #[serde(default = "crate::util::dot")]
     path: String,
     #[serde(default)]
     glob: Option<String>,

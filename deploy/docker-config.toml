@@ -6,8 +6,8 @@
 bind = "127.0.0.1:8787"
 public_url = "https://workbench.example.com"
 data_dir = "/data"
-mode = "read_only"
 
 [[workspace]]
-name = "default"
+name = "main"
+mode = "read_only"
 projects = ["/workspace"]

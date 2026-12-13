@@ -14,13 +14,9 @@ use crate::util::{clip_line, human_size};
 
 const MAX_LINE_CHARS: usize = 2000;
 
-fn d_dot() -> String {
-    ".".into()
-}
-
 #[derive(Deserialize)]
 pub struct ListArgs {
-    #[serde(default = "d_dot")]
+    #[serde(default = "crate::util::dot")]
     path: String,
     #[serde(default)]
     depth: Option<usize>,
@@ -225,7 +221,7 @@ pub fn read_file(app: &ToolCtx, a: ReadArgs) -> ToolResult {
 #[derive(Deserialize)]
 pub struct FindArgs {
     glob: String,
-    #[serde(default = "d_dot")]
+    #[serde(default = "crate::util::dot")]
     path: String,
     #[serde(default)]
     max_results: Option<usize>,

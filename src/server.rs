@@ -58,10 +58,6 @@ pub struct AppState {
 
 pub type App = Arc<AppState>;
 
-fn mtime(p: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
-}
-
 pub fn auth_file(data_dir: &Path) -> PathBuf {
     data_dir.join("auth.toml")
 }
@@ -78,7 +74,7 @@ impl AppState {
     pub fn secrets(&self) -> Arc<Secrets> {
         let mut g = crate::util::lock(&self.secrets);
         if let Some(p) = &self.auth_path {
-            let m = mtime(p);
+            let m = crate::util::mtime(p);
             if m.is_some() && m != g.1 {
                 match Secrets::load(p) {
                     Ok(s) => {
@@ -130,7 +126,7 @@ impl AppState {
         let mut allowed_origins = vec![cfg.public_origin()];
         allowed_origins.extend(cfg.server.allowed_origins.iter().cloned());
         let auth_path = persist.then(|| auth_file(&dd));
-        let auth_mtime = auth_path.as_deref().and_then(mtime);
+        let auth_mtime = auth_path.as_deref().and_then(crate::util::mtime);
         let lim = &cfg.limits;
         Ok(Arc::new(AppState {
             workspaces,

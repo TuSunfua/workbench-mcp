@@ -28,9 +28,15 @@ pub struct Secrets {
 
 impl Secrets {
     pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            anyhow::bail!(
+                "no owner login at {}; run `workbench-mcp init`",
+                path.display()
+            );
+        }
         crate::util::check_private_file(path)?;
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading {} (run `workbench-mcp init`)", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let file: AuthFile = toml::from_str(&text)?;
         PasswordHash::new(&file.password_hash)
             .map_err(|e| anyhow::anyhow!("bad password_hash in {}: {e}", path.display()))?;

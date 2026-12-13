@@ -12,11 +12,13 @@ A single-binary MCP server (Rust 2021, MSRV 1.88, tokio + axum) that gives remot
 |---|---|
 | `src/main.rs` | the CLI |
 | `src/config.rs` | config schema, validation, defaults, `STANDARD_COMMANDS_TOML`, starter config |
-| `src/workspace.rs` | workspaces, projects, per-grant `View` |
+| `src/workspace.rs` | workspaces, projects, `describe`, live reload |
+| `src/admin.rs` | config edits for the CLI (`toml_edit`) |
+| `src/ui.rs` | CLI colours and log format |
 | `src/server.rs` | `AppState`, router, Host/Origin guard, revocation file, shutdown |
-| `src/mcp.rs` | JSON-RPC over `/mcp`, sessions, `INSTRUCTIONS` |
+| `src/mcp.rs` | JSON-RPC over `/mcp`, sessions and their workspace pick, `INSTRUCTIONS` |
 | `src/oauth/` | authorization server, approval page (`mod.rs`), token store (`store.rs`), password + TOTP (`secrets.rs`) |
-| `src/policy/path.rs` | `PathGuard`: path resolution, deny list, read-only and cross-workspace checks |
+| `src/policy/path.rs` | `PathGuard`: path resolution, deny list, read-only checks |
 | `src/policy/command.rs` | command rules and argument matching |
 | `src/tools/` | tool schemas (`mod.rs` `DEFS`) and implementations |
 | `tests/e2e.rs` | end-to-end tests through the real router |
@@ -29,7 +31,7 @@ A single-binary MCP server (Rust 2021, MSRV 1.88, tokio + axum) that gives remot
 ## Invariants
 
 - Every file path goes through `PathGuard`; every write also through `check_write`. Every command through the workspace's policy and `check_arg_path`. No shell, no bypass.
-- A connector only sees the workspaces granted at approval (`View`). Never resolve paths against all workspaces inside a tool call.
+- A connector only sees the workspaces granted at approval; a session works in one of them (`ToolCtx.ws`). Never resolve paths against other workspaces inside a tool call.
 - Jobs belong to the token family that started them.
 - No workspace or project is special: no "first", no default.
 - Claude is supported best but never assumed: no hardcoded client names, origins or wording outside config defaults and `agent_context` profiles.
@@ -40,7 +42,7 @@ A single-binary MCP server (Rust 2021, MSRV 1.88, tokio + axum) that gives remot
 
 1. Ask whether an existing tool can take a parameter instead. Two tools may overlap only when each saves tokens or calls in its own case; write that case in `docs/agents.md`.
 2. Add the schema to `DEFS` in `src/tools/mod.rs` (English, as short as possible) and the dispatch in `call`/`sync_call`.
-3. Take `&ToolCtx`; resolve paths with `c.app.view.guard`.
+3. Take `&ToolCtx`; resolve paths with `c.ws.guard`.
 4. Mark it in `available()` if it writes or runs commands.
 5. Add an e2e test; keep `tools/list` under the budget in `tests/e2e.rs`.
 6. Update `docs/agents.md` and the tool list in `README.md` if users see it.

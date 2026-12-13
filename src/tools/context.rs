@@ -443,21 +443,7 @@ fn imports(text: &str, from: &Path) -> Vec<PathBuf> {
             } else {
                 base.join(s)
             };
-            out.push(normalize(&p));
-        }
-    }
-    out
-}
-
-fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            c => out.push(c),
+            out.extend(crate::policy::path::normalize(&p));
         }
     }
     out
