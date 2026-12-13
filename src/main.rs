@@ -28,20 +28,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// First setup: write the config and set the owner password (+ TOTP).
+    /// First setup: write the config with the public URL and set the owner
+    /// password (+ TOTP). Add workspaces afterwards with `workspace add`.
     Init {
         /// Public HTTPS URL served by Cloudflare Tunnel, e.g. https://workbench.example.com
         #[arg(long)]
         public_url: Option<String>,
-        /// Name of the first workspace.
-        #[arg(long, default_value = "main")]
-        workspace: String,
-        /// Mode of the first workspace.
-        #[arg(long, value_parser = parse_mode, default_value = "read_only")]
-        mode: Mode,
-        /// A folder agents may work in (a project). Repeat for more.
-        #[arg(long)]
-        project: Vec<PathBuf>,
         #[command(flatten)]
         login: LoginArgs,
     },
@@ -243,13 +235,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(config::default_config_path);
 
     match cli.cmd {
-        Cmd::Init {
-            public_url,
-            workspace,
-            mode,
-            project,
-            login,
-        } => init(&config_path, public_url, &workspace, mode, project, &login),
+        Cmd::Init { public_url, login } => init(&config_path, public_url, &login),
         Cmd::Workspace { cmd } => workspace_cmd(&config_path, cmd),
         Cmd::Project { cmd } => project_cmd(&config_path, cmd),
         Cmd::Command { cmd } => command_cmd(&config_path, cmd),
@@ -294,7 +280,12 @@ fn main() -> Result<()> {
                 ui::note("LOCKED: every request is refused until `workbench-mcp unlock`");
             }
             println!();
-            for w in app.workspaces.all().iter() {
+            let all = app.workspaces.all();
+            if all.is_empty() {
+                ui::note("no workspace yet: add one with `workbench-mcp workspace add <name> --project <path>`");
+                println!();
+            }
+            for w in all.iter() {
                 print_workspace(w, false);
             }
             print!("{}", ui::dim(&app.cfg.limits.summary()));
@@ -450,28 +441,16 @@ fn read_password(from_stdin: bool) -> Result<String> {
     Ok(a)
 }
 
-fn init(
-    config_path: &Path,
-    public_url: Option<String>,
-    workspace: &str,
-    mode: Mode,
-    projects: Vec<PathBuf>,
-    login: &LoginArgs,
-) -> Result<()> {
+fn init(config_path: &Path, public_url: Option<String>, login: &LoginArgs) -> Result<()> {
     if !config_path.exists() {
         let Some(url) = public_url else {
-            bail!("no config yet: pass --public-url https://workbench.your-domain.com and --project /path/to/code");
+            bail!("no config yet: pass --public-url https://workbench.your-domain.com");
         };
-        if projects.is_empty() {
-            bail!("pass at least one --project /path/to/code");
-        }
-        let mut doc = ConfigDoc::create(config_path, &url, &config::default_data_dir());
-        doc.add_workspace(workspace, Some(mode), None, &projects)?;
-        doc.save()?;
+        ConfigDoc::create(config_path, &url, &config::default_data_dir()).save()?;
         ui::ok(&format!("wrote {}", config_path.display()));
-    } else if public_url.is_some() || !projects.is_empty() {
+    } else if public_url.is_some() {
         ui::note(&format!(
-            "{} exists; --public-url/--project ignored (see `workbench-mcp workspace --help`)",
+            "{} exists; --public-url ignored (edit [server] public_url there)",
             config_path.display()
         ));
     }
@@ -482,7 +461,9 @@ fn init(
         set_login(&cfg, login)?;
     }
     println!(
-        "\nNext: `workbench-mcp check`, then `workbench-mcp serve`.\nConnector URL: {}",
+        "\nNext: create a workspace and its projects, then start the server:\n  \
+         workbench-mcp workspace add <name> --mode read_write --project <path>\n  \
+         workbench-mcp serve\nConnector URL: {}",
         ui::bold(&cfg.resource_url())
     );
     Ok(())
@@ -543,6 +524,7 @@ fn workspace_cmd(path: &Path, cmd: WorkspaceCmd) -> Result<()> {
                     })?;
                     print_workspace(w, true);
                 }
+                _ if all.is_empty() => ui::note("no workspace yet: add one with `workbench-mcp workspace add <name> --project <path>`"),
                 _ => all.iter().for_each(|w| print_workspace(w, false)),
             }
             Ok(())

@@ -24,7 +24,7 @@ pub struct Config {
     #[serde(default)]
     pub limits: Limits,
     /// `[[workspace]]` entries: what a connector can be granted.
-    #[serde(rename = "workspace")]
+    #[serde(rename = "workspace", default)]
     pub workspaces: Vec<WorkspaceConfig>,
     #[serde(default)]
     pub deny: DenyConfig,
@@ -664,8 +664,12 @@ pub fn expand(p: &Path) -> PathBuf {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config {}", path.display()))?;
+        let text = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "reading config {} (first setup: `workbench-mcp init --public-url https://…`)",
+                path.display()
+            )
+        })?;
         let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.finish()?;
@@ -707,9 +711,6 @@ impl Config {
                  (set allow_non_loopback = true only if you really mean it, e.g. inside Docker)",
                 self.server.bind
             );
-        }
-        if self.workspaces.is_empty() {
-            bail!("at least one [[workspace]] is required");
         }
         let ok_desc = |what: &str, d: &Option<String>| match d {
             Some(d) if d.chars().count() > MAX_DESCRIPTION || d.chars().any(char::is_control) => {

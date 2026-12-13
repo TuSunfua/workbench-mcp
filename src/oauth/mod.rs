@@ -324,6 +324,11 @@ pub async fn authorize_get(
         created: now_secs(),
         workspaces: vec![],
     };
+    if app.workspaces.all().is_empty() {
+        return error_page(
+            "There is no workspace to grant yet. On the server run `workbench-mcp workspace add <name> --project <path>`, then connect again.",
+        );
+    }
     let id = app.store.create_pending(pending.clone());
     consent(
         &app,

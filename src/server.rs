@@ -328,7 +328,13 @@ pub async fn serve(app: App) -> anyhow::Result<()> {
         .collect();
     tracing::info!("listening on http://{addr}");
     tracing::info!("connector URL  {}", app.cfg.resource_url());
-    tracing::info!("workspaces     {}", ws.join(", "));
+    if ws.is_empty() {
+        tracing::warn!(
+            "no workspace yet: add one with `workbench-mcp workspace add <name> --project <path>`"
+        );
+    } else {
+        tracing::info!("workspaces     {}", ws.join(", "));
+    }
     app.audit
         .log("start", json!({"bind": addr.to_string(), "workspaces": ws}));
     // On SIGTERM/Ctrl-C: kill every running command (its whole process
