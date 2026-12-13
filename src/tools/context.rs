@@ -257,7 +257,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn project_entries(&self, r: Resolved, out: &mut Vec<Entry>) -> Result<(), ToolError> {
-        let root = self.app.ws.guard.roots()[r.root].1.clone();
+        let root = self.app.ws.guard.roots()[r.root].clone();
         let target = if r.abs.is_dir() {
             r.abs.clone()
         } else {
@@ -359,7 +359,7 @@ impl<'a> Ctx<'a> {
             .guard
             .roots()
             .iter()
-            .find_map(|(_, root)| p.strip_prefix(root).ok())
+            .find_map(|root| p.strip_prefix(root).ok())
             .map(|r| r.to_string_lossy().to_string())
             .unwrap_or_default();
         out.push(Entry {

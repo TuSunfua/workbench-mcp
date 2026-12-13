@@ -6,8 +6,7 @@ use anyhow::{bail, Context, Result};
 use toml_edit::{value, Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
 use crate::config::{
-    effective_commands, expand, project_name, standard_commands, valid_name, CommandRule, Config,
-    Mode,
+    check_name, effective_commands, expand, standard_commands, CommandRule, Config, Mode,
 };
 
 pub struct ConfigDoc {
@@ -39,10 +38,10 @@ impl ConfigDoc {
         })
     }
 
-    /// A new config with only `[server]`; add a workspace before saving.
+    /// A new config with only `[server]`.
     pub fn create(path: &Path, public_url: &str, data_dir: &Path) -> Self {
         let text = format!(
-            "# workbench-mcp configuration. Edit with `workbench-mcp workspace|project|command`,\n\
+            "# workbench-mcp configuration. Edit with `workbench-mcp workspace|command`,\n\
              # or by hand (every option: config.example.toml). A running server picks up\n\
              # workspace and command changes by itself.\n\n\
              [server]\nbind = \"127.0.0.1:8787\"\npublic_url = {}\ndata_dir = {}\n",
@@ -81,9 +80,7 @@ impl ConfigDoc {
         description: Option<&str>,
         projects: &[PathBuf],
     ) -> Result<()> {
-        if !valid_name(name) {
-            bail!("workspace names use letters, digits, '-', '_', '.' (at most 40)");
-        }
+        check_name(name)?;
         if self.ws_index(name).is_some() {
             bail!("workspace '{name}' exists");
         }
@@ -96,7 +93,7 @@ impl ConfigDoc {
         t["projects"] = value(Array::new());
         self.workspaces().push(t);
         for p in projects {
-            self.add_project(name, p, None, None)?;
+            self.add_project(name, p, None)?;
         }
         Ok(())
     }
@@ -110,9 +107,7 @@ impl ConfigDoc {
         description: Option<&str>,
     ) -> Result<()> {
         if let Some(n) = rename {
-            if !valid_name(n) {
-                bail!("workspace names use letters, digits, '-', '_', '.' (at most 40)");
-            }
+            check_name(n)?;
             if n != name && self.ws_index(n).is_some() {
                 bail!("workspace '{n}' exists");
             }
@@ -134,92 +129,55 @@ impl ConfigDoc {
         Ok(())
     }
 
-    /// Add a folder to a workspace; returns the project's name.
+    /// Add a folder to a workspace; returns its canonical path.
     pub fn add_project(
         &mut self,
         ws: &str,
         path: &Path,
-        name: Option<&str>,
         description: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<PathBuf> {
         let path = std::fs::canonicalize(expand(path))
             .with_context(|| format!("project folder {}", path.display()))?;
         if !path.is_dir() {
             bail!("{} is not a folder", path.display());
         }
-        let taken = self.project_names(ws)?;
-        let name = match name {
-            Some(n) => n.to_string(),
-            None => {
-                let base = project_name(&path);
-                (1..)
-                    .map(|k| {
-                        if k == 1 {
-                            base.clone()
-                        } else {
-                            format!("{base}{k}")
-                        }
-                    })
-                    .find(|n| !taken.contains(n))
-                    .unwrap_or(base)
-            }
-        };
-        if !valid_name(&name) {
-            bail!("project names use letters, digits, '-', '_', '.' (at most 40)");
-        }
-        if taken.contains(&name) {
-            bail!("project '{name}' exists; pass --name");
-        }
-        let mut p = InlineTable::new();
-        p.insert("name", name.as_str().into());
-        p.insert("path", path.to_string_lossy().as_ref().into());
-        if let Some(d) = description.filter(|d| !d.is_empty()) {
-            p.insert("description", d.into());
+        if self.project_pos(ws, &path)?.is_some() {
+            bail!("{} is already in '{ws}'", path.display());
         }
         let arr = projects_mut(self.ws(ws)?)?;
-        arr.push(p);
+        match description.filter(|d| !d.is_empty()) {
+            Some(d) => {
+                let mut p = InlineTable::new();
+                p.insert("path", path.to_string_lossy().as_ref().into());
+                p.insert("description", d.into());
+                arr.push(p);
+            }
+            None => arr.push(path.to_string_lossy().as_ref()),
+        }
         tidy(arr);
-        Ok(name)
+        Ok(path)
     }
 
-    /// Rename a project or change its description (`Some("")` clears it).
-    pub fn set_project(
-        &mut self,
-        ws: &str,
-        name: &str,
-        rename: Option<&str>,
-        description: Option<&str>,
-    ) -> Result<()> {
-        if let Some(n) = rename {
-            if !valid_name(n) {
-                bail!("project names use letters, digits, '-', '_', '.' (at most 40)");
-            }
-            if n != name && self.project_names(ws)?.iter().any(|p| p == n) {
-                bail!("project '{n}' exists in '{ws}'");
-            }
-        }
-        let pi = self.project_pos(ws, name)?;
+    /// Change a project's description (`""` clears it).
+    pub fn set_project(&mut self, ws: &str, path: &Path, description: &str) -> Result<()> {
+        let pi = self.find_project(ws, path)?;
         let arr = projects_mut(self.ws(ws)?)?;
-        let mut t = named(&arr.get(pi).expect("index").clone())?;
-        if let Some(n) = rename {
-            t.insert("name", n.into());
+        let p = entry_path(arr.get(pi).expect("index")).expect("a project entry");
+        if description.is_empty() {
+            arr.replace(pi, p.as_str());
+        } else {
+            let mut t = InlineTable::new();
+            t.insert("path", p.as_str().into());
+            t.insert("description", description.into());
+            arr.replace(pi, t);
         }
-        match description {
-            Some("") => {
-                t.remove("description");
-            }
-            Some(d) => {
-                t.insert("description", d.into());
-            }
-            None => {}
-        }
-        arr.replace(pi, t);
         tidy(arr);
         Ok(())
     }
 
-    pub fn remove_project(&mut self, ws: &str, name: &str) -> Result<()> {
-        let pi = self.project_pos(ws, name)?;
+    /// Remove a project; its folder may already be gone.
+    pub fn remove_project(&mut self, ws: &str, path: &Path) -> Result<()> {
+        let pi = self.find_project(ws, path)?;
         let arr = projects_mut(self.ws(ws)?)?;
         arr.remove(pi);
         tidy(arr);
@@ -329,20 +287,31 @@ impl ConfigDoc {
             .context("`command` must be [[command]] tables")
     }
 
-    fn project_names(&mut self, ws: &str) -> Result<Vec<String>> {
+    /// The position of the entry naming the same folder as `path`.
+    fn project_pos(&mut self, ws: &str, path: &Path) -> Result<Option<usize>> {
+        let want = same_folder_key(path);
         let t = self.ws(ws)?;
-        Ok(t.get("projects")
-            .and_then(Item::as_array)
-            .map(|a| a.iter().filter_map(entry_name).collect())
-            .unwrap_or_default())
+        Ok(t.get("projects").and_then(Item::as_array).and_then(|a| {
+            a.iter()
+                .position(|v| entry_path(v).is_some_and(|p| same_folder_key(Path::new(&p)) == want))
+        }))
     }
 
-    fn project_pos(&mut self, ws: &str, name: &str) -> Result<usize> {
-        self.project_names(ws)?
-            .iter()
-            .position(|n| n == name)
-            .with_context(|| format!("no project '{name}' in workspace '{ws}'"))
+    fn find_project(&mut self, ws: &str, path: &Path) -> Result<usize> {
+        self.project_pos(ws, path)?.with_context(|| {
+            format!(
+                "{} is not a project of '{ws}'; see `workbench-mcp workspace {ws}`",
+                path.display()
+            )
+        })
     }
+}
+
+/// A path made comparable: `~` expanded, absolute, canonical when it exists.
+fn same_folder_key(p: &Path) -> PathBuf {
+    let e = expand(p);
+    let abs = std::path::absolute(&e).unwrap_or(e);
+    std::fs::canonicalize(&abs).unwrap_or(abs)
 }
 
 fn no_ws(name: &str) -> String {
@@ -373,25 +342,11 @@ fn projects_mut(t: &mut Table) -> Result<&mut Array> {
         .context("projects must be an array")
 }
 
-fn entry_name(v: &Value) -> Option<String> {
+fn entry_path(v: &Value) -> Option<String> {
     match v {
-        Value::String(s) => Some(project_name(Path::new(s.value()))),
-        Value::InlineTable(t) => t.get("name").and_then(Value::as_str).map(String::from),
+        Value::String(s) => Some(s.value().clone()),
+        Value::InlineTable(t) => t.get("path").and_then(Value::as_str).map(String::from),
         _ => None,
-    }
-}
-
-/// A project entry as `{ name, path }`, whichever form it was written in.
-fn named(v: &Value) -> Result<InlineTable> {
-    match v {
-        Value::String(s) => {
-            let mut t = InlineTable::new();
-            t.insert("name", project_name(Path::new(s.value())).into());
-            t.insert("path", s.value().as_str().into());
-            Ok(t)
-        }
-        Value::InlineTable(t) => Ok(t.clone()),
-        _ => bail!("a project is a path or {{ name, path }}"),
     }
 }
 
@@ -482,34 +437,35 @@ mod tests {
         let mut d = ConfigDoc::open(&path).unwrap();
         d.add_workspace("side", None, Some("Docs only"), &[t.path().join("b")])
             .unwrap();
+        assert!(d.add_workspace("Side", None, None, &[]).is_ok());
+        assert!(d.add_workspace("side", None, None, &[]).is_err());
+        assert!(d.add_workspace("my side", None, None, &[]).is_err());
+        d.remove_workspace("Side").unwrap();
+        let c = std::fs::canonicalize(t.path().join("c")).unwrap();
         assert_eq!(
-            d.add_project("side", &t.path().join("c"), Some("docs"), Some("the docs"))
+            d.add_project("side", &t.path().join("c"), Some("the docs"))
                 .unwrap(),
-            "docs"
+            c
         );
-        assert!(d
-            .add_project("side", &t.path().join("a"), Some("docs"), None)
-            .is_err());
-        assert_eq!(
-            d.add_project("side", &t.path().join("a"), None, None)
-                .unwrap(),
-            "a"
-        );
-        d.set_project("side", "b", Some("bee"), Some("B things"))
+        assert!(d.add_project("side", &t.path().join("b/"), None).is_err());
+        d.add_project("side", &t.path().join("a"), None).unwrap();
+        d.set_project("side", &t.path().join("b"), "B things")
             .unwrap();
         d.set_workspace("main", Some("primary"), None, Some("Main code"))
             .unwrap();
         let cfg = d.save().unwrap();
         assert_eq!(cfg.workspaces.len(), 2);
         let side = cfg.workspaces[1].projects();
-        assert_eq!(side[0].name, "bee");
+        assert_eq!(side.len(), 3);
         assert_eq!(side[0].description.as_deref(), Some("B things"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my note") && text.contains("max_output_chars = 20000"));
 
         let mut d = ConfigDoc::open(&path).unwrap();
-        d.remove_project("primary", "docs").unwrap_err();
-        d.remove_project("side", "docs").unwrap();
+        d.remove_project("primary", &c).unwrap_err();
+        d.set_project("side", &c, "").unwrap();
+        std::fs::remove_dir(&c).unwrap();
+        d.remove_project("side", &c).unwrap();
         d.remove_workspace("side").unwrap();
         assert!(d.remove_workspace("side").is_err());
         let cfg = d.save().unwrap();

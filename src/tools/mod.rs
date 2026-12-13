@@ -322,13 +322,11 @@ impl Scope {
     pub fn new(app: &ToolCtx, path: &str) -> Result<Self, ToolError> {
         let roots = app.ws.guard.roots();
         if roots.len() > 1 && matches!(path.trim(), "" | "." | "./") {
-            let outer = |r: &Path| !roots.iter().any(|(_, o)| o != r && r.starts_with(o));
             return Ok(Self(
                 roots
                     .iter()
                     .enumerate()
-                    .filter(|(_, (_, r))| outer(r))
-                    .map(|(root, (_, r))| Resolved {
+                    .map(|(root, r)| Resolved {
                         abs: r.clone(),
                         root,
                         rel: Default::default(),
@@ -390,10 +388,13 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
 
 /// The paths rule for a workspace, one line.
 pub fn paths_rule(w: &Workspace) -> String {
-    match w.projects.as_slice() {
-        [p] => format!("Paths are relative to @{} (or @{}/path).", p.name, p.name),
-        _ => "Paths: '@project/path'; a relative path goes to the project that has it.".into(),
+    if w.projects.is_empty() {
+        return "No projects yet: ask the owner to add one.".into();
     }
+    format!(
+        "Paths are relative to {} (absolute ones work too).",
+        w.guard.base().display()
+    )
 }
 
 /// The workspaces this caller may pick from.

@@ -31,12 +31,12 @@ File: `~/.config/workbench-mcp/config.toml` (or `-c`, or `WORKBENCH_MCP_CONFIG`)
 
 ```toml
 [[workspace]]
-name = "personal"            # letters, digits, - _ . ; at most 40
+name = "personal"            # a letter, then a-z, digits, - _ ; unique, at most 40
 description = "Side projects" # optional, at most 200 chars; shown to agents
 mode = "read_write"          # optional; default read_only
-projects = [
-  "~/code/api",              # named "api" (last folder)
-  { name = "site", path = "~/code/web", description = "Next.js storefront" },
+projects = [                 # optional; folders, known by their path
+  "~/code/api",
+  { path = "~/code/web", description = "Next.js storefront" },
 ]
 exclude_commands = ["cargo"] # optional
 
@@ -45,9 +45,10 @@ program = "make"
 subcommands = ["test"]
 ```
 
-- A project is a folder agents may work in. Paths are absolute (or `~`), never `/`.
-- Every workspace needs at least one project. Project names are unique inside a workspace; the same folder may be in several workspaces (for example read-write in one, read-only in another).
-- Projects of one workspace may not overlap (one inside another), so every path resolves to one project.
+- Workspace names are ASCII: a letter, then letters, digits, `-`, `_`; no spaces; unique ignoring case. `add`, `list` and `help` are reserved.
+- A project is a folder agents may work in, known by its path: absolute (or `~`), never `/`. It has no name. The same folder may be in several workspaces (for example read-write in one, read-only in another).
+- Projects of one workspace may not overlap (one inside another). A workspace may have no projects yet.
+- Agents use paths relative to the workspace's base: the deepest folder holding all its projects (`~/code` for the example above; with one project, the project itself). Absolute paths work too. A path outside every project is refused, even inside the base.
 - A connector gets the workspaces ticked when the owner approved it. With only one workspace, it is granted without asking. Change a grant by revoking the connector (`workbench-mcp connectors revoke <id>`) and connecting again.
 - Each agent session works in one workspace. The agent's first call is always `use_workspace`, even with one granted, and the pick holds until the session ends. Agents see the workspace's description, its projects (with a detected kind such as `rust` or `node` and their description) and the programs they may run, so they need not explore first.
 - Session memory is kept per workspace.
@@ -58,12 +59,13 @@ Each command validates the whole file before saving and keeps comments and layou
 
 | Command | Does |
 |---|---|
-| `workbench-mcp workspace list` / `show <name>` | workspaces, projects, commands (`show`: subcommands and limits too) |
-| `workspace add <name> [--mode rw] [--description …] [--project PATH]…` | new workspace |
-| `workspace set <name> [--mode] [--description ""] [--rename NEW]` | change it; connectors granted the old name must reconnect after a rename |
-| `workspace remove <name>` | remove it |
-| `project add <ws> <path> [--name] [--description]` | add a folder; the name defaults to the last folder |
-| `project set <ws> <name> [--description] [--rename]`, `project remove <ws> <name>` | change or remove |
+| `workbench-mcp workspace list` | workspaces, projects, programs |
+| `workspace add <name> [--mode rw] [--description …] [--project PATH]…` | new workspace; projects now or later |
+| `workspace <name>` | show it, with each program's subcommands |
+| `workspace <name> set [--mode] [--description ""] [--rename NEW]` | change it; connectors granted the old name must reconnect after a rename |
+| `workspace <name> remove` | remove it |
+| `workspace <name> project add <path> [--description …]` | add a folder |
+| `workspace <name> project set <path> --description …` (`""` clears), `workspace <name> project remove <path>` | change or remove; removing never touches the folder, and works after the folder is gone |
 | `command add <program> [-w ws] [--sub a,b] [--deny ARG] [--read-only] [--timeout S] [--env K=V] [--pass-env NAME] [--path]` | allow a program in one workspace, or in all without `-w`; replaces a rule for the same program there |
 | `command remove <program> [-w ws]` | stop allowing it there; if shared or standard rules still allow it in that workspace, adds it to `exclude_commands` |
 

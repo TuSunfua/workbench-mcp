@@ -30,9 +30,8 @@ A connector is granted one or more workspaces. Each agent session works in exact
 
 Inside the workspace, no project is the default.
 
-- `@project/some/path` picks a project. An absolute path belongs to the project that contains it.
-- With one project, relative paths are under it and output paths are plain.
-- With several, a relative path goes to the one project where it exists (a new file: where its parent folder exists); if several fit or none, the error lists `@a, @b` to pick from. Every output path is `@project/...`, so it can be passed back unchanged.
+- Projects have no names; the workspace list shows `in <base>` and each project as a path from it (`api/`, `web/`). The base is the deepest folder holding every project; with one project it is the project.
+- Relative paths start at the base; absolute paths work too. A path outside every project is refused; with several projects the error lists them (`api/, web/`). Output paths are shown from the base, so they can be passed back unchanged. This needs no naming scheme to learn and no guessing which project a path belongs to.
 - `list_dir`, `search`, `find_files`, `outline` and `agent_context` cover every project when no path is given.
 - Writes into a `read_only` workspace fail with `workspace 'x' is read-only`.
 - `run_command` uses the workspace's command rules; path arguments must stay in its projects. A refusal says what is allowed (programs, subcommands) and whether the command needs a `read_write` workspace.

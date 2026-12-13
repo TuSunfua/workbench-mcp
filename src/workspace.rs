@@ -11,7 +11,6 @@ use crate::policy::command::CommandPolicy;
 use crate::policy::path::PathGuard;
 
 pub struct Project {
-    pub name: String,
     /// Canonical path.
     pub path: PathBuf,
     pub description: Option<String>,
@@ -38,9 +37,9 @@ impl Workspace {
         self.policy.summary_programs(self.mode) != "none"
     }
 
-    /// A few lines for agents: name, mode, description, projects, commands.
-    /// One block per workspace for agents: the short form names projects and
-    /// programs; the full form adds paths and allowed subcommands.
+    /// One block per workspace for agents: the base folder, each project as
+    /// a path shown from it, and the programs; the full form adds each
+    /// program's allowed subcommands.
     pub fn describe(&self, full: bool) -> String {
         let mode = crate::admin::mode_str(self.mode);
         let mut s = format!("{} ({mode})", self.name);
@@ -48,11 +47,16 @@ impl Workspace {
             let _ = write!(s, ": {d}");
         }
         s.push('\n');
-        for p in &self.projects {
-            let _ = write!(s, "  @{}", p.name);
-            if full {
-                let _ = write!(s, " = {}", p.path.display());
+        if self.projects.is_empty() {
+            s.push_str("  no projects yet\n");
+        } else {
+            let _ = writeln!(s, "  in {}", self.guard.base().display());
+        }
+        for (i, p) in self.projects.iter().enumerate() {
+            if self.projects.len() == 1 && p.kind.is_empty() && p.description.is_none() {
+                break;
             }
+            let _ = write!(s, "  {}/", self.guard.display(i, Path::new("")));
             if !p.kind.is_empty() {
                 let _ = write!(s, " {}", p.kind);
             }
@@ -183,37 +187,32 @@ fn build(cfg: &Config, protected: &[PathBuf]) -> anyhow::Result<Vec<Arc<Workspac
             for p in w.projects() {
                 let path = std::fs::canonicalize(&p.path).map_err(|e| {
                     anyhow::anyhow!(
-                        "project '{}' ({}) in workspace '{}': {e}",
-                        p.name,
+                        "project {} in workspace '{}': {e}",
                         p.path.display(),
                         w.name
                     )
                 })?;
                 if !path.is_dir() {
-                    anyhow::bail!("project '{}' is not a directory", p.name);
+                    anyhow::bail!("project {} is not a directory", p.path.display());
                 }
                 if let Some(o) = projects
                     .iter()
                     .find(|o| o.path.starts_with(&path) || path.starts_with(&o.path))
                 {
                     anyhow::bail!(
-                        "workspace '{}': projects '{}' and '{}' overlap",
+                        "workspace '{}': projects {} and {} overlap",
                         w.name,
-                        o.name,
-                        p.name
+                        o.path.display(),
+                        path.display()
                     );
                 }
                 projects.push(Project {
                     kind: kind(&path),
-                    name: p.name,
                     description: p.description,
                     path,
                 });
             }
-            let roots = projects
-                .iter()
-                .map(|p| (p.name.clone(), p.path.clone()))
-                .collect();
+            let roots = projects.iter().map(|p| p.path.clone()).collect();
             Ok(Arc::new(Workspace {
                 name: w.name.clone(),
                 description: w.description.clone(),
@@ -229,7 +228,7 @@ fn build(cfg: &Config, protected: &[PathBuf]) -> anyhow::Result<Vec<Arc<Workspac
 fn guard(
     name: &str,
     mode: Mode,
-    roots: Vec<(String, PathBuf)>,
+    roots: Vec<PathBuf>,
     deny: &DenyConfig,
     protected: &[PathBuf],
 ) -> anyhow::Result<PathGuard> {
@@ -248,14 +247,14 @@ fn warn_about(all: &[Arc<Workspace>], dd: &Path) {
     for p in all.iter().flat_map(|w| &w.projects) {
         if dd.starts_with(&p.path) {
             tracing::warn!(
-                "data_dir is inside project '{}'; tools still cannot reach it, but keep it outside",
-                p.name
+                "data_dir is inside project {}; tools still cannot reach it, but keep it outside",
+                p.path.display()
             );
         }
         if p.path == home {
             tracing::warn!(
-                "project '{}' is your whole home directory; consider a narrower one",
-                p.name
+                "project {} is your whole home directory; consider a narrower one",
+                p.path.display()
             );
         }
     }
@@ -335,11 +334,11 @@ mod tests {
         let w = Workspaces::new(&ok, None).unwrap();
         assert_eq!(w.granted(&["x".into(), "gone".into()]).len(), 1);
         assert_eq!(w.get("x").unwrap().projects[0].kind, "rust");
-        assert!(w.get("x").unwrap().describe(false).contains("@a rust"));
+        assert!(w.get("x").unwrap().describe(false).contains("  ./ rust\n"));
 
         let bad = config(
             &format!(
-                "[[workspace]]\nname = \"x\"\nprojects = [\"{}\", {{ name = \"b\", path = \"{}\" }}]\n",
+                "[[workspace]]\nname = \"x\"\nprojects = [\"{}\", {{ path = \"{}\" }}]\n",
                 a.display(),
                 a.join("b").display()
             ),
@@ -381,9 +380,7 @@ mod tests {
         };
         bump(format!("{head}{}{}", ws("one"), ws("two")));
         assert!(w.get("two").is_some());
-        bump(format!(
-            "{head}[[workspace]]\nname = \"bad\"\nprojects = []\n"
-        ));
+        bump(format!("{head}[[workspace]]\nname = \"bad name\"\n"));
         assert!(w.get("two").is_some());
     }
 }

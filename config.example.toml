@@ -1,5 +1,5 @@
 # workbench-mcp — full example. Copy to ~/.config/workbench-mcp/config.toml
-# (or run `workbench-mcp init --public-url ... --project ...` to generate one).
+# (or run `workbench-mcp init --public-url ...` to generate one).
 # Nothing secret goes in this file; the password hash and TOTP secret live in
 # <data_dir>/auth.toml (mode 600), created by `workbench-mcp init`.
 
@@ -15,12 +15,13 @@ data_dir = "~/.local/share/workbench-mcp"
 # A workspace is a set of projects (folders) with a mode (read_only by
 # default) and a command allowlist. When you approve a connector you tick the
 # workspaces it may use; it never sees the others. Each agent session works in
-# one of them, picked at its start. Agents address files as "@project/path"
-# (with one project, plain relative paths work). Project names are unique in a
-# workspace; a bare path is named after its last folder. A folder may be in
+# one of them, picked at its start. Workspace names start with a letter, then
+# letters a-z, digits, '-', '_'; unique, no spaces. A project is a folder,
+# known by its path; agents use paths relative to the deepest folder holding
+# all of a workspace's projects (absolute paths work too). A folder may be in
 # several workspaces. Descriptions (one line, optional) are shown to agents.
 #
-# Manage this section without an editor: `workbench-mcp workspace|project|command`.
+# Manage this section without an editor: `workbench-mcp workspace|command`.
 # A running server reloads workspaces, projects and commands when this file changes.
 #
 # Commands: every workspace inherits the standard git rules, then the
@@ -35,7 +36,7 @@ description = "My side projects"
 mode = "read_write"
 projects = [
   "~/code/api",
-  { name = "web", path = "~/code/web", description = "Next.js front end of api" },
+  { path = "~/code/web", description = "Next.js front end of api" },
 ]
 
 [[workspace.command]]
@@ -47,7 +48,7 @@ timeout_secs = 600
 
 [[workspace]]
 name = "client"
-projects = [{ name = "client-app", path = "~/work/app" }]
+projects = ["~/work/app"]
 exclude_commands = ["git"]
 
 [limits]

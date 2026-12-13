@@ -329,9 +329,7 @@ pub async fn serve(app: App) -> anyhow::Result<()> {
     tracing::info!("listening on http://{addr}");
     tracing::info!("connector URL  {}", app.cfg.resource_url());
     if ws.is_empty() {
-        tracing::warn!(
-            "no workspace yet: add one with `workbench-mcp workspace add <name> --project <path>`"
-        );
+        tracing::warn!("no workspace yet: add one with `workbench-mcp workspace add <name>`");
     } else {
         tracing::info!("workspaces     {}", ws.join(", "));
     }

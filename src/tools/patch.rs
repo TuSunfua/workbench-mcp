@@ -636,7 +636,7 @@ fn prune_empty_dirs(app: &ToolCtx, abs: &Path) {
     let roots = app.ws.guard.roots();
     let mut dir = abs.parent();
     while let Some(d) = dir {
-        if roots.iter().any(|(_, r)| r == d)
+        if roots.iter().any(|r| r == d)
             || !app.ws.guard.allowed_abs(d)
             || std::fs::remove_dir(d).is_err()
         {

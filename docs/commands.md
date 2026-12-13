@@ -1,6 +1,6 @@
 # Command allowlist
 
-`run_command` runs only programs allowed in the session's workspace, in a project folder (`cwd`, default the single project or `@project`). Anything else the agent needs from the shell, it asks the owner to run, as one command with one line on why.
+`run_command` runs only programs allowed in the session's workspace, in a project folder (`cwd`: a path like any other; with one project it defaults to the project, with several it is required, e.g. `api`). Anything else the agent needs from the shell, it asks the owner to run, as one command with one line on why.
 
 ## Layers
 

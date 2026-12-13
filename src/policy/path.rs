@@ -9,8 +9,10 @@ use crate::config::DenyConfig;
 /// The projects of one workspace, as file tools may see them.
 #[derive(Debug)]
 pub struct PathGuard {
-    /// (name, canonical path)
-    roots: Vec<(String, PathBuf)>,
+    /// Canonical project paths.
+    roots: Vec<PathBuf>,
+    /// Deepest folder holding every project; relative paths start here.
+    base: PathBuf,
     workspace: String,
     writable: bool,
     deny: GlobSet,
@@ -48,12 +50,10 @@ pub enum PathError {
     Denied,
     #[error("no such file or directory")]
     NotFound,
-    #[error("unknown project '@{0}'")]
-    UnknownRoot(String),
     #[error("invalid path")]
     Invalid,
-    #[error("several projects fit; start the path with one of {0}")]
-    PickRoot(String),
+    #[error("path is outside your projects; start it with one of {0}")]
+    PickProject(String),
     #[error("workspace '{0}' is read-only")]
     ReadOnly(String),
 }
@@ -62,7 +62,7 @@ impl PathGuard {
     pub fn new(
         workspace: &str,
         writable: bool,
-        roots: Vec<(String, PathBuf)>,
+        roots: Vec<PathBuf>,
         deny: &DenyConfig,
         protected: Vec<PathBuf>,
     ) -> anyhow::Result<Self> {
@@ -76,6 +76,7 @@ impl PathGuard {
             b.add(g);
         }
         Ok(Self {
+            base: common_base(&roots),
             roots,
             workspace: workspace.to_string(),
             writable,
@@ -93,64 +94,39 @@ impl PathGuard {
         }
     }
 
-    pub fn roots(&self) -> &[(String, PathBuf)] {
+    pub fn roots(&self) -> &[PathBuf] {
         &self.roots
     }
 
-    /// How paths are shown: plain with one root, `@name/rel` (every root
-    /// alike) with several, so a shown path can always be passed back.
+    pub fn base(&self) -> &Path {
+        &self.base
+    }
+
     pub fn display(&self, root: usize, rel: &Path) -> String {
-        let r = rel.to_string_lossy();
-        match (self.roots.len(), r.is_empty()) {
-            (1, true) => ".".into(),
-            (1, false) => r.into_owned(),
-            (_, true) => format!("@{}", self.roots[root].0),
-            (_, false) => format!("@{}/{r}", self.roots[root].0),
+        self.show(&self.roots[root].join(rel))
+    }
+
+    /// How a path is shown: relative to the base ("." for the base itself),
+    /// or absolute when the base is "/", so it can always be passed back.
+    fn show(&self, abs: &Path) -> String {
+        if self.base == Path::new("/") {
+            return abs.display().to_string();
+        }
+        match abs.strip_prefix(&self.base) {
+            Ok(r) if r.as_os_str().is_empty() => ".".into(),
+            Ok(r) => r.to_string_lossy().into_owned(),
+            Err(_) => abs.display().to_string(),
         }
     }
 
-    /// `@a/, @b/`: every root name, for messages.
-    pub fn root_names(&self) -> String {
-        let names: Vec<String> = self.roots.iter().map(|(n, _)| format!("@{n}/")).collect();
+    /// `api/, web/`: every project as shown, for messages.
+    fn project_list(&self) -> String {
+        let names: Vec<String> = self
+            .roots
+            .iter()
+            .map(|r| format!("{}/", self.show(r)))
+            .collect();
         names.join(", ")
-    }
-
-    /// The root a relative path belongs to when there are several: the one
-    /// where it exists, else (for a new path) the one where most of it does.
-    fn pick_root(&self, rel: &str, intent: Intent) -> Result<PathBuf, PathError> {
-        let mut denied = false;
-        let mut cands = Vec::new();
-        for (_, base) in &self.roots {
-            let Some(p) = normalize(&base.join(rel)) else {
-                continue;
-            };
-            match self.locate(&p) {
-                Some((_, r)) if self.is_denied_rel(&r) || self.is_protected(&p) => denied = true,
-                Some(_) => cands.push(p),
-                None => {}
-            }
-        }
-        if cands.is_empty() {
-            return Err(if denied {
-                PathError::Denied
-            } else {
-                PathError::Outside
-            });
-        }
-        let depth = |p: &Path| {
-            p.ancestors()
-                .position(|a| std::fs::symlink_metadata(a).is_ok())
-                .unwrap_or(usize::MAX)
-        };
-        let best = cands.iter().map(|p| depth(p)).min().unwrap_or(usize::MAX);
-        if best > 0 && intent == Intent::Existing {
-            return Err(PathError::NotFound);
-        }
-        let mut hits = cands.into_iter().filter(|p| depth(p) == best);
-        match (hits.next(), hits.next()) {
-            (Some(p), None) => Ok(p),
-            _ => Err(PathError::PickRoot(self.root_names())),
-        }
     }
 
     pub fn resolve(&self, input: &str, intent: Intent) -> Result<Resolved, PathError> {
@@ -158,24 +134,17 @@ impl PathGuard {
             return Err(PathError::Invalid);
         }
         let input = if input.trim().is_empty() { "." } else { input };
-        let candidate: PathBuf = if let Some(rest) = input.strip_prefix('@') {
-            let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
-            let (_, base) = self
-                .roots
-                .iter()
-                .find(|(n, _)| n == name)
-                .ok_or_else(|| PathError::UnknownRoot(name.to_string()))?;
-            base.join(tail)
-        } else if Path::new(input).is_absolute() {
-            PathBuf::from(input)
-        } else if let [(_, base)] = self.roots.as_slice() {
-            base.join(input)
-        } else {
-            self.pick_root(input, intent)?
+        let relative = !Path::new(input).is_absolute();
+        let outside = || {
+            if relative && self.roots.len() > 1 {
+                PathError::PickProject(self.project_list())
+            } else {
+                PathError::Outside
+            }
         };
-        let lexical = normalize(&candidate).ok_or(PathError::Outside)?;
+        let lexical = normalize(&self.base.join(input)).ok_or_else(outside)?;
 
-        let (_, req_rel) = self.locate(&lexical).ok_or(PathError::Outside)?;
+        let (_, req_rel) = self.locate(&lexical).ok_or_else(outside)?;
         if self.is_denied_rel(&req_rel) {
             return Err(PathError::Denied);
         }
@@ -200,7 +169,6 @@ impl PathGuard {
         let (parent, name) = match t.rsplit_once('/') {
             Some(("", n)) => ("/", n),
             Some((p, n)) => (p, n),
-            None if t.starts_with('@') => return Err(PathError::Invalid),
             None => (".", t),
         };
         if name.is_empty() || name == "." || name == ".." {
@@ -224,7 +192,7 @@ impl PathGuard {
     /// Which root contains `p` (longest match) and the relative remainder.
     fn locate(&self, p: &Path) -> Option<(usize, PathBuf)> {
         let mut best: Option<(usize, usize)> = None;
-        for (i, (_, r)) in self.roots.iter().enumerate() {
+        for (i, r) in self.roots.iter().enumerate() {
             if p.starts_with(r) {
                 let len = r.as_os_str().len();
                 if best.is_none_or(|(_, l)| len > l) {
@@ -232,7 +200,7 @@ impl PathGuard {
                 }
             }
         }
-        best.map(|(i, _)| (i, p.strip_prefix(&self.roots[i].1).unwrap().to_path_buf()))
+        best.map(|(i, _)| (i, p.strip_prefix(&self.roots[i]).unwrap().to_path_buf()))
     }
 
     pub fn is_denied_rel(&self, rel: &Path) -> bool {
@@ -302,6 +270,20 @@ impl PathGuard {
     }
 }
 
+/// The deepest folder that holds every root ("/" when there is none).
+fn common_base(roots: &[PathBuf]) -> PathBuf {
+    let Some(first) = roots.first() else {
+        return PathBuf::from("/");
+    };
+    let mut base = first.clone();
+    while !roots.iter().all(|r| r.starts_with(&base)) {
+        if !base.pop() {
+            return PathBuf::from("/");
+        }
+    }
+    base
+}
+
 /// Lexically resolve `.` and `..` in an absolute path. `None` if it climbs above `/`.
 pub fn normalize(p: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
@@ -368,7 +350,7 @@ mod tests {
     fn guard_ws(dir: &Path, names: &[&str], writable: bool) -> PathGuard {
         let roots = names
             .iter()
-            .map(|n| ((*n).into(), std::fs::canonicalize(dir.join(n)).unwrap()))
+            .map(|n| std::fs::canonicalize(dir.join(n)).unwrap())
             .collect();
         let deny = DenyConfig::default();
         PathGuard::new("w", writable, roots, &deny, vec![dir.join("data")]).unwrap()
@@ -461,41 +443,44 @@ mod tests {
     }
 
     #[test]
-    fn several_roots_are_equal() {
+    fn several_projects_share_a_base() {
         let (t, _) = setup();
         let b = t.path().join("b");
         std::fs::create_dir_all(b.join("src")).unwrap();
-        std::fs::create_dir_all(b.join("docs")).unwrap();
         std::fs::write(b.join("src/main.rs"), "").unwrap();
-        std::fs::write(b.join("only.txt"), "").unwrap();
         let g = guard_roots(t.path(), &["ws", "b"]);
-        let r = g.resolve("@ws/src/main.rs", Intent::Existing).unwrap();
-        assert_eq!(r.display(&g), "@ws/src/main.rs");
-        assert_eq!(g.display(1, Path::new("")), "@b");
-        let r = g.resolve("only.txt", Intent::Existing).unwrap();
-        assert_eq!(r.display(&g), "@b/only.txt");
-        let r = g.resolve("docs/new.md", Intent::Create).unwrap();
-        assert_eq!(r.display(&g), "@b/docs/new.md");
-        for (p, i) in [
-            ("src/main.rs", Intent::Existing),
-            (".", Intent::Existing),
-            ("new.txt", Intent::Create),
-            ("src/new.rs", Intent::Create),
-        ] {
+        assert_eq!(g.base(), std::fs::canonicalize(t.path()).unwrap());
+        let r = g.resolve("ws/src/main.rs", Intent::Existing).unwrap();
+        assert_eq!(r.display(&g), "ws/src/main.rs");
+        assert_eq!(g.display(1, Path::new("")), "b");
+        let abs = g.base().join("b/src/main.rs");
+        let r = g.resolve(&abs.to_string_lossy(), Intent::Existing).unwrap();
+        assert_eq!(r.display(&g), "b/src/main.rs");
+        let r = g.resolve("b/docs/new.md", Intent::Create).unwrap();
+        assert_eq!(r.display(&g), "b/docs/new.md");
+        for p in ["src/main.rs", ".", "outside.txt", "data/x"] {
             assert!(
-                matches!(g.resolve(p, i), Err(PathError::PickRoot(_))),
+                matches!(g.resolve(p, Intent::Create), Err(PathError::PickProject(_))),
                 "{p}"
             );
         }
         assert!(matches!(
-            g.resolve("nope.txt", Intent::Existing),
+            g.resolve("b/nope.txt", Intent::Existing),
             Err(PathError::NotFound)
         ));
         assert!(matches!(
-            g.resolve(".env", Intent::Existing),
+            g.resolve("ws/.env", Intent::Existing),
             Err(PathError::Denied)
         ));
         assert!(g.resolve("../outside.txt", Intent::Existing).is_err());
+    }
+
+    #[test]
+    fn base_of_unrelated_projects_is_root() {
+        let roots = [PathBuf::from("/a/x"), PathBuf::from("/b/y")];
+        assert_eq!(common_base(&roots), PathBuf::from("/"));
+        let roots = [PathBuf::from("/c/a"), PathBuf::from("/c/ab")];
+        assert_eq!(common_base(&roots), PathBuf::from("/c"));
     }
 
     #[test]

@@ -41,15 +41,11 @@ enum Cmd {
     Serve,
     /// Check the config and print the connector URL, workspaces, commands and limits.
     Check,
-    /// List, show, add, change or remove workspaces.
+    /// List or add workspaces; show, change or remove one, and its projects.
+    #[command(after_help = WORKSPACE_HELP)]
     Workspace {
         #[command(subcommand)]
         cmd: WorkspaceCmd,
-    },
-    /// Add, change or remove a workspace's projects.
-    Project {
-        #[command(subcommand)]
-        cmd: ProjectCmd,
     },
     /// Allow or stop allowing a program, in one workspace or in all.
     Command {
@@ -95,16 +91,23 @@ fn parse_mode(s: &str) -> Result<Mode, String> {
     }
 }
 
-/// Changes are written to the config file, comments kept; a running server
-/// picks them up by itself.
+const WORKSPACE_HELP: &str = "\
+One workspace, by name:
+  workbench-mcp workspace <name>                          show it
+  workbench-mcp workspace <name> set [--mode] [--description] [--rename]
+  workbench-mcp workspace <name> remove
+  workbench-mcp workspace <name> project add <path> [--description]
+  workbench-mcp workspace <name> project set <path> --description <text>
+  workbench-mcp workspace <name> project remove <path>
+Names: a letter, then letters a-z, digits, '-', '_'; unique. A project is a
+folder, known by its path. Changes are written to the config file, comments
+kept; a running server picks them up by itself.";
+
 #[derive(Subcommand)]
 enum WorkspaceCmd {
     /// Every workspace: mode, projects, programs.
     List,
-    /// One workspace with each program's allowed subcommands.
-    Show {
-        name: String,
-    },
+    /// Create a workspace; add projects now with --project or later.
     Add {
         name: String,
         #[arg(long, value_parser = parse_mode, default_value = "read_only")]
@@ -113,12 +116,26 @@ enum WorkspaceCmd {
         #[arg(long)]
         description: Option<String>,
         /// A folder to add as a project. Repeat for more.
-        #[arg(long = "project", required = true)]
+        #[arg(long = "project")]
         projects: Vec<PathBuf>,
     },
+    #[command(external_subcommand)]
+    Named(Vec<String>),
+}
+
+/// `workspace <name> ...`, parsed after the name.
+#[derive(Parser)]
+struct NamedWorkspace {
+    #[command(subcommand)]
+    cmd: Option<NamedCmd>,
+}
+
+#[derive(Subcommand)]
+enum NamedCmd {
+    /// Show it with each program's allowed subcommands (the default).
+    Show,
     /// Change mode, description ("" clears it) or name.
     Set {
-        name: String,
         #[arg(long, value_parser = parse_mode)]
         mode: Option<Mode>,
         #[arg(long)]
@@ -127,35 +144,30 @@ enum WorkspaceCmd {
         #[arg(long = "rename")]
         rename: Option<String>,
     },
-    Remove {
-        name: String,
+    Remove,
+    /// Add, describe or remove a project: a folder, known by its path.
+    Project {
+        #[command(subcommand)]
+        cmd: ProjectCmd,
     },
 }
 
 #[derive(Subcommand)]
 enum ProjectCmd {
     Add {
-        workspace: String,
         path: PathBuf,
-        /// Default: the folder's name.
-        #[arg(long)]
-        name: Option<String>,
+        /// One line shown to agents.
         #[arg(long)]
         description: Option<String>,
     },
-    /// Change description ("" clears it) or name.
+    /// Change the description ("" clears it).
     Set {
-        workspace: String,
-        name: String,
+        path: PathBuf,
         #[arg(long)]
-        description: Option<String>,
-        #[arg(long = "rename")]
-        rename: Option<String>,
+        description: String,
     },
-    Remove {
-        workspace: String,
-        name: String,
-    },
+    /// Remove it from the workspace (the folder is not touched).
+    Remove { path: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -237,7 +249,6 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Init { public_url, login } => init(&config_path, public_url, &login),
         Cmd::Workspace { cmd } => workspace_cmd(&config_path, cmd),
-        Cmd::Project { cmd } => project_cmd(&config_path, cmd),
         Cmd::Command { cmd } => command_cmd(&config_path, cmd),
         Cmd::Passwd { login } => {
             let cfg = Config::load(&config_path)?;
@@ -282,7 +293,7 @@ fn main() -> Result<()> {
             println!();
             let all = app.workspaces.all();
             if all.is_empty() {
-                ui::note("no workspace yet: add one with `workbench-mcp workspace add <name> --project <path>`");
+                ui::note(NO_WORKSPACE);
                 println!();
             }
             for w in all.iter() {
@@ -461,8 +472,9 @@ fn init(config_path: &Path, public_url: Option<String>, login: &LoginArgs) -> Re
         set_login(&cfg, login)?;
     }
     println!(
-        "\nNext: create a workspace and its projects, then start the server:\n  \
-         workbench-mcp workspace add <name> --mode read_write --project <path>\n  \
+        "\nNext: create a workspace, add its projects, then start the server:\n  \
+         workbench-mcp workspace add <name> --mode read_write\n  \
+         workbench-mcp workspace <name> project add <path>\n  \
          workbench-mcp serve\nConnector URL: {}",
         ui::bold(&cfg.resource_url())
     );
@@ -478,21 +490,30 @@ fn print_workspace(w: &Workspace, full: bool) {
         .map(|d| format!("  {d}"))
         .unwrap_or_default();
     println!("{}  {mode}{}", ui::bold(&w.name), ui::dim(&desc));
-    let width = w.projects.iter().map(|p| p.name.len()).max().unwrap_or(0) + 1;
-    for p in &w.projects {
-        let desc = p
-            .description
-            .as_deref()
-            .map(|d| format!("  {d}"))
-            .unwrap_or_default();
+    if w.projects.is_empty() {
         println!(
-            "  {:<width$}  {:<9} {}{}",
-            format!("@{}", p.name),
-            p.kind,
-            ui::dim(&p.path.display().to_string()),
-            desc,
-            width = width
+            "  {}",
+            ui::dim(&format!(
+                "no projects: workbench-mcp workspace {} project add <path>",
+                w.name
+            ))
         );
+    }
+    let width = w
+        .projects
+        .iter()
+        .map(|p| p.path.as_os_str().len())
+        .max()
+        .unwrap_or(0);
+    for p in &w.projects {
+        let mut line = format!("  {:<width$}", p.path.display().to_string());
+        if !p.kind.is_empty() {
+            line.push_str(&format!("  {}", ui::dim(&p.kind)));
+        }
+        if let Some(d) = &p.description {
+            line.push_str(&format!("  {d}"));
+        }
+        println!("{}", line.trim_end());
     }
     if full {
         print!("{}", w.policy.describe(w.mode));
@@ -514,19 +535,13 @@ fn saved(doc: &ConfigDoc, what: &str) -> Result<()> {
 
 fn workspace_cmd(path: &Path, cmd: WorkspaceCmd) -> Result<()> {
     match cmd {
-        WorkspaceCmd::List | WorkspaceCmd::Show { .. } => {
+        WorkspaceCmd::List => {
             let cfg = Config::load(path)?;
             let all = Workspaces::new(&cfg, None)?.all();
-            match cmd {
-                WorkspaceCmd::Show { name } => {
-                    let w = all.iter().find(|w| w.name == name).with_context(|| {
-                        format!("no workspace '{name}'; see `workbench-mcp workspace list`")
-                    })?;
-                    print_workspace(w, true);
-                }
-                _ if all.is_empty() => ui::note("no workspace yet: add one with `workbench-mcp workspace add <name> --project <path>`"),
-                _ => all.iter().for_each(|w| print_workspace(w, false)),
+            if all.is_empty() {
+                ui::note(NO_WORKSPACE);
             }
+            all.iter().for_each(|w| print_workspace(w, false));
             Ok(())
         }
         WorkspaceCmd::Add {
@@ -537,62 +552,78 @@ fn workspace_cmd(path: &Path, cmd: WorkspaceCmd) -> Result<()> {
         } => {
             let mut doc = ConfigDoc::open(path)?;
             doc.add_workspace(&name, Some(mode), description.as_deref(), &projects)?;
-            saved(
-                &doc,
-                &format!("added workspace '{name}'; tick it when you approve a connector"),
-            )
+            saved(&doc, &format!("added workspace '{name}'"))?;
+            if projects.is_empty() {
+                println!("Add its projects: workbench-mcp workspace {name} project add <path>");
+            }
+            println!("Tick it when you approve a connector.");
+            Ok(())
         }
-        WorkspaceCmd::Set {
-            name,
+        WorkspaceCmd::Named(args) => {
+            let name = args.first().cloned().unwrap_or_default();
+            let parsed = NamedWorkspace::try_parse_from(
+                std::iter::once(format!("workbench-mcp workspace {name}"))
+                    .chain(args.into_iter().skip(1)),
+            )
+            .unwrap_or_else(|e| e.exit());
+            named_cmd(path, &name, parsed.cmd.unwrap_or(NamedCmd::Show))
+        }
+    }
+}
+
+const NO_WORKSPACE: &str = "no workspace yet: add one with `workbench-mcp workspace add <name>`";
+
+fn named_cmd(path: &Path, name: &str, cmd: NamedCmd) -> Result<()> {
+    let open = || ConfigDoc::open(path);
+    match cmd {
+        NamedCmd::Show => {
+            let cfg = Config::load(path)?;
+            let all = Workspaces::new(&cfg, None)?.all();
+            let w = all.iter().find(|w| w.name == name).with_context(|| {
+                format!("no workspace '{name}'; see `workbench-mcp workspace list`")
+            })?;
+            print_workspace(w, true);
+            Ok(())
+        }
+        NamedCmd::Set {
             mode,
             description,
             rename,
         } => {
-            let mut doc = ConfigDoc::open(path)?;
-            doc.set_workspace(&name, rename.as_deref(), mode, description.as_deref())?;
+            let mut doc = open()?;
+            doc.set_workspace(name, rename.as_deref(), mode, description.as_deref())?;
             saved(&doc, &format!("updated workspace '{name}'"))?;
-            if let Some(n) = rename.filter(|n| *n != name) {
+            if let Some(n) = rename.filter(|n| n != name) {
                 ui::note(&format!(
                     "connectors granted '{name}' must connect again to use '{n}'"
                 ));
             }
             Ok(())
         }
-        WorkspaceCmd::Remove { name } => {
-            let mut doc = ConfigDoc::open(path)?;
-            doc.remove_workspace(&name)?;
+        NamedCmd::Remove => {
+            let mut doc = open()?;
+            doc.remove_workspace(name)?;
             saved(&doc, &format!("removed workspace '{name}'"))
         }
+        NamedCmd::Project { cmd } => {
+            let mut doc = open()?;
+            let msg = match cmd {
+                ProjectCmd::Add { path, description } => {
+                    let p = doc.add_project(name, &path, description.as_deref())?;
+                    format!("added {} to '{name}'", p.display())
+                }
+                ProjectCmd::Set { path, description } => {
+                    doc.set_project(name, &path, &description)?;
+                    format!("updated {} in '{name}'", path.display())
+                }
+                ProjectCmd::Remove { path } => {
+                    doc.remove_project(name, &path)?;
+                    format!("removed {} from '{name}'", path.display())
+                }
+            };
+            saved(&doc, &msg)
+        }
     }
-}
-
-fn project_cmd(path: &Path, cmd: ProjectCmd) -> Result<()> {
-    let mut doc = ConfigDoc::open(path)?;
-    let msg = match cmd {
-        ProjectCmd::Add {
-            workspace,
-            path,
-            name,
-            description,
-        } => {
-            let n = doc.add_project(&workspace, &path, name.as_deref(), description.as_deref())?;
-            format!("added @{n} to '{workspace}'")
-        }
-        ProjectCmd::Set {
-            workspace,
-            name,
-            description,
-            rename,
-        } => {
-            doc.set_project(&workspace, &name, rename.as_deref(), description.as_deref())?;
-            format!("updated @{name} in '{workspace}'")
-        }
-        ProjectCmd::Remove { workspace, name } => {
-            doc.remove_project(&workspace, &name)?;
-            format!("removed @{name} from '{workspace}'")
-        }
-    };
-    saved(&doc, &msg)
 }
 
 fn command_cmd(path: &Path, cmd: CommandCmd) -> Result<()> {

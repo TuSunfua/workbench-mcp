@@ -33,7 +33,7 @@ fn setup() -> Env {
 
 fn setup_with(extra: &str) -> Env {
     setup_full(
-        "[[workspace]]\nname = \"ws\"\nmode = \"read_write\"\nprojects = [{ name = \"ws\", path = \"{WS}\" }]\n",
+        "[[workspace]]\nname = \"ws\"\nmode = \"read_write\"\nprojects = [\"{WS}\"]\n",
         extra,
     )
 }
@@ -463,12 +463,16 @@ async fn full_flow() {
     assert!(names.contains(&"read_file") && names.contains(&"edit_file"));
     // tools/list is sent with every agent turn, so it has a size budget.
     let tools_bytes = list["result"]["tools"].to_string().len();
-    let instr_bytes = init["result"]["instructions"].as_str().unwrap_or("").len();
+    let instr = init["result"]["instructions"].as_str().unwrap_or("");
+    let instr_bytes = instr.split("\nWorkspaces:").next().unwrap_or("").len();
     eprintln!(
         "tools/list {tools_bytes} bytes, {} tools; instructions {instr_bytes} bytes",
         names.len()
     );
-    assert!(tools_bytes < 7000 && instr_bytes < 600, "tools/list grew");
+    assert!(
+        tools_bytes < 7000 && instr_bytes < 560 && instr.len() < 700,
+        "tools/list grew"
+    );
 
     // Tools.
     let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
@@ -1144,7 +1148,7 @@ index 1..2 100644\n--- a/b.txt\n+++ b/c.txt\n@@ -1 +1 @@\n-bee\n+sea\n";
         json!({"action":"move","path":"proj","to":"proj2"}),
         json!({"action":"copy","path":"proj","to":"proj2"}),
         json!({"action":"delete","path":".","recursive":true}),
-        json!({"action":"delete","path":"@ws","recursive":true}),
+        json!({"action":"delete","path":e.ws,"recursive":true}),
         json!({"action":"move","path":"c.txt","to":"../outside2.txt"}),
         json!({"action":"move","path":"../outside.txt","to":"in.txt"}),
     ] {
@@ -1591,7 +1595,7 @@ async fn commands_leave_nothing_behind() {
 async fn two_projects_are_equal() {
     let e = setup_full(
         "[[workspace]]\nname = \"w\"\nmode = \"read_write\"\n\
-         projects = [{ name = \"ws\", path = \"{WS}\" }, \"{TMP}/two\"]\n",
+         projects = [\"{WS}\", \"{TMP}/two\"]\n",
         "",
     );
     let two = e.ws.parent().unwrap().join("two");
@@ -1600,50 +1604,53 @@ async fn two_projects_are_equal() {
     std::fs::write(two.join("notes.md"), "# Notes\n").unwrap();
     let (_, access, _) = connect(&e, 0).await;
 
-    // Listings and searches with no path cover every project, shown alike.
+    // Listings and searches with no path cover every project, shown alike,
+    // as paths from the folder holding both.
     let (txt, err) = tool(&e.app, &access, "list_dir", json!({"depth": 1})).await;
     assert!(
-        !err && txt.contains("@ws/\n") && txt.contains("@two/\n"),
+        !err && txt.contains("ws/\n") && txt.contains("two/\n"),
         "{txt}"
     );
     let (txt, err) = tool(&e.app, &access, "search", json!({"pattern":"fn hello"})).await;
     assert!(!err, "{txt}");
     assert!(
-        txt.contains("@ws/src/lib.rs") && txt.contains("@two/src/lib.rs"),
+        txt.contains("ws/src/lib.rs") && txt.contains("two/src/lib.rs"),
         "{txt}"
     );
     let (txt, _) = tool(&e.app, &access, "find_files", json!({"glob":"**/*.md"})).await;
-    assert_eq!(txt.trim(), "@two/notes.md");
+    assert_eq!(txt.trim(), "two/notes.md");
     let (txt, _) = tool(&e.app, &access, "outline", json!({"glob":"*.rs"})).await;
     assert!(
-        txt.contains("@ws/src/lib.rs") && txt.contains("@two/src/lib.rs"),
+        txt.contains("ws/src/lib.rs") && txt.contains("two/src/lib.rs"),
         "{txt}"
     );
 
-    // A relative path goes to the one project that has it; else say which.
-    let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"notes.md"})).await;
-    assert!(!err && txt.contains("1|# Notes"), "{txt}");
+    // Paths start at that folder; one outside every project names them.
     let (txt, err) = tool(&e.app, &access, "read_file", json!({"path":"src/lib.rs"})).await;
-    assert!(err && txt.contains("@ws/, @two/"), "{txt}");
+    assert!(err && txt.contains("ws/, two/"), "{txt}");
     let (txt, err) = tool(
         &e.app,
         &access,
         "read_file",
-        json!({"path":"@two/src/lib.rs"}),
+        json!({"path":"two/src/lib.rs"}),
     )
     .await;
     assert!(!err && txt.contains("hello2"), "{txt}");
+    let abs = two.join("notes.md");
     let (txt, err) = tool(
         &e.app,
         &access,
         "edit_file",
-        json!({"path":"notes.md","old_string":"# Notes","new_string":"# Notes 2"}),
+        json!({"path":abs,"old_string":"# Notes","new_string":"# Notes 2"}),
     )
     .await;
-    assert!(!err && txt.contains("@two/notes.md"), "{txt}");
+    assert!(!err && txt.contains("two/notes.md"), "{txt}");
     let (txt, _) = tool(&e.app, &access, "server_info", json!({})).await;
+    let base = std::fs::canonicalize(e.ws.parent().unwrap()).unwrap();
     assert!(
-        txt.contains("  @ws = ") && txt.contains("  @two = ") && !txt.contains('*'),
+        txt.contains(&format!("  in {}\n  ws/", base.display()))
+            && txt.contains("  two/\n")
+            && !txt.contains('*'),
         "{txt}"
     );
 }
@@ -1659,9 +1666,9 @@ fn job_id(txt: &str) -> u64 {
 #[tokio::test]
 async fn each_session_works_in_one_workspace() {
     let e = setup_full(
-        "[[workspace]]\nname = \"main\"\nmode = \"read_write\"\nprojects = [{ name = \"ws\", path = \"{WS}\" }]\n\
+        "[[workspace]]\nname = \"main\"\nmode = \"read_write\"\nprojects = [\"{WS}\"]\n\
          [[workspace]]\nname = \"other\"\ndescription = \"Docs, read only\"\n\
-         projects = [\"{TMP}/two\", { name = \"ws\", path = \"{WS}\" }]\n",
+         projects = [\"{TMP}/two\", \"{WS}\"]\n",
         "[[command]]\nprogram = \"sleep\"\nread_only = true\n",
     );
     let two = e.ws.parent().unwrap().join("two");
@@ -1711,10 +1718,10 @@ async fn each_session_works_in_one_workspace() {
         &e.app,
         &only_main,
         "read_file",
-        json!({"path":"@two/notes.md"}),
+        json!({"path":"../two/notes.md"}),
     )
     .await;
-    assert!(err && txt.contains("unknown project"), "{txt}");
+    assert!(err && txt.contains("outside"), "{txt}");
     let outside = two.join("notes.md").canonicalize().unwrap();
     let (txt, err) = tool(
         &e.app,
@@ -1754,14 +1761,7 @@ async fn each_session_works_in_one_workspace() {
         "{instr}"
     );
     let sid = h["mcp-session-id"].to_str().unwrap().to_string();
-    let (txt, err) = stool(
-        &e,
-        &both,
-        &sid,
-        "read_file",
-        json!({"path":"@two/notes.md"}),
-    )
-    .await;
+    let (txt, err) = stool(&e, &both, &sid, "read_file", json!({"path":"two/notes.md"})).await;
     assert!(err && txt.contains("call use_workspace first"), "{txt}");
     let (txt, err) = stool(&e, &both, &sid, "use_workspace", json!({"name":"other"})).await;
     assert!(
@@ -1770,14 +1770,7 @@ async fn each_session_works_in_one_workspace() {
     );
     let (txt, err) = stool(&e, &both, &sid, "use_workspace", json!({"name":"main"})).await;
     assert!(err && txt.contains("cannot switch"), "{txt}");
-    let (txt, err) = stool(
-        &e,
-        &both,
-        &sid,
-        "read_file",
-        json!({"path":"@two/notes.md"}),
-    )
-    .await;
+    let (txt, err) = stool(&e, &both, &sid, "read_file", json!({"path":"two/notes.md"})).await;
     assert!(!err && txt.contains("# Two"), "{txt}");
     // The same folder can be a project of several workspaces.
     let (txt, err) = stool(
@@ -1785,7 +1778,7 @@ async fn each_session_works_in_one_workspace() {
         &both,
         &sid,
         "read_file",
-        json!({"path":"@ws/src/lib.rs"}),
+        json!({"path":"ws/src/lib.rs"}),
     )
     .await;
     assert!(!err && txt.contains("hello"), "{txt}");
@@ -1794,7 +1787,7 @@ async fn each_session_works_in_one_workspace() {
         &both,
         &sid,
         "write_file",
-        json!({"path":"@two/x.md","content":"x"}),
+        json!({"path":"two/x.md","content":"x"}),
     )
     .await;
     assert!(err && txt.contains("read-only"), "{txt}");
@@ -1804,7 +1797,7 @@ async fn each_session_works_in_one_workspace() {
             &both,
             &sid,
             "run_command",
-            json!({"program":"git","args":["add","."],"cwd":"@two"}),
+            json!({"program":"git","args":["add","."],"cwd":"two"}),
         )
         .await;
         assert!(err && txt.contains("needs a read_write workspace"), "{txt}");
@@ -1819,7 +1812,7 @@ async fn each_session_works_in_one_workspace() {
         &both,
         &sid2,
         "edit_file",
-        json!({"path":"@ws/src/lib.rs","old_string":"\"hello\"","new_string":"\"hi\""}),
+        json!({"path":"src/lib.rs","old_string":"\"hello\"","new_string":"\"hi\""}),
     )
     .await;
     assert!(!err, "{txt}");
@@ -1828,7 +1821,7 @@ async fn each_session_works_in_one_workspace() {
         &both,
         &sid2,
         "run_command",
-        json!({"program":"cat","args":[abs.to_string_lossy()],"cwd":"@ws"}),
+        json!({"program":"cat","args":[abs.to_string_lossy()]}),
     )
     .await;
     assert!(
@@ -1858,13 +1851,8 @@ async fn config_changes_apply_without_restart() {
     let (_, access, _) = connect(&e, 0).await;
     std::fs::create_dir_all(e.ws.parent().unwrap().join("two")).unwrap();
     let mut doc = workbench_mcp::admin::ConfigDoc::open(&e.config).unwrap();
-    doc.add_project(
-        "ws",
-        &e.ws.parent().unwrap().join("two"),
-        None,
-        Some("second"),
-    )
-    .unwrap();
+    doc.add_project("ws", &e.ws.parent().unwrap().join("two"), Some("second"))
+        .unwrap();
     let echo = toml::from_str("program = \"echo\"\nread_only = true").unwrap();
     doc.add_command(Some("ws"), &echo).unwrap();
     doc.save().unwrap();
@@ -1878,14 +1866,14 @@ async fn config_changes_apply_without_restart() {
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let (txt, _) = tool(&e.app, &access, "server_info", json!({})).await;
     assert!(
-        txt.contains("@two = ") && txt.contains(": second") && txt.contains("echo"),
+        txt.contains("  two/: second\n") && txt.contains("echo"),
         "{txt}"
     );
     let (txt, err) = tool(
         &e.app,
         &access,
         "run_command",
-        json!({"program":"echo","args":["hi"],"cwd":"@ws"}),
+        json!({"program":"echo","args":["hi"],"cwd":"ws"}),
     )
     .await;
     assert!(!err && txt.contains("hi"), "{txt}");
@@ -1903,7 +1891,7 @@ async fn config_changes_apply_without_restart() {
         &e.app,
         &access,
         "read_file",
-        json!({"path":"@ws/src/lib.rs"}),
+        json!({"path":"ws/src/lib.rs"}),
     )
     .await;
     assert!(!err, "{txt}");

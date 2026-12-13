@@ -326,7 +326,7 @@ pub async fn authorize_get(
     };
     if app.workspaces.all().is_empty() {
         return error_page(
-            "There is no workspace to grant yet. On the server run `workbench-mcp workspace add <name> --project <path>`, then connect again.",
+            "There is no workspace to grant yet. On the server run `workbench-mcp workspace add <name>`, then connect again.",
         );
     }
     let id = app.store.create_pending(pending.clone());
@@ -377,7 +377,11 @@ fn consent(
     }
     let all = app.workspaces.all();
     let card = |w: &crate::workspace::Workspace, input: &str| {
-        let projects: Vec<String> = w.projects.iter().map(|p| format!("@{}", p.name)).collect();
+        let projects: Vec<String> = w
+            .projects
+            .iter()
+            .map(|p| p.path.display().to_string())
+            .collect();
         let (cls, mode) = if w.writable() {
             ("rw", "read-write")
         } else {
@@ -390,7 +394,7 @@ fn consent(
                 .as_deref()
                 .map(|d| format!("<small>{}</small>", html_escape(d)))
                 .unwrap_or_default(),
-            html_escape(&projects.join(" "))
+            html_escape(&projects.join(", "))
         )
     };
     let mut boxes = String::new();

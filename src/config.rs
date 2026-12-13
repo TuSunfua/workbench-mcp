@@ -196,6 +196,7 @@ pub struct WorkspaceConfig {
     pub description: Option<String>,
     #[serde(default)]
     pub mode: Mode,
+    #[serde(default)]
     pub projects: Vec<ProjectEntry>,
     /// Programs dropped from the inherited rules.
     #[serde(default)]
@@ -204,17 +205,18 @@ pub struct WorkspaceConfig {
     pub commands: Vec<CommandRule>,
 }
 
+/// A project is a folder, known by its path: `"/path"` or
+/// `{ path = "/path", description = "..." }`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ProjectEntry {
     Path(PathBuf),
-    Named(Project),
+    Full(Project),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
-    pub name: String,
     pub path: PathBuf,
     /// What the project is, shown to agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,25 +224,18 @@ pub struct Project {
 }
 
 impl WorkspaceConfig {
-    /// Projects with their names (after `Config::finish`, every entry is named).
     pub fn projects(&self) -> Vec<Project> {
         self.projects
             .iter()
             .map(|p| match p {
-                ProjectEntry::Named(p) => p.clone(),
+                ProjectEntry::Full(p) => p.clone(),
                 ProjectEntry::Path(path) => Project {
-                    name: project_name(path),
                     path: path.clone(),
                     description: None,
                 },
             })
             .collect()
     }
-}
-
-pub fn project_name(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(|| "root".into(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Standard rules every workspace inherits (see docs/commands.md).
@@ -676,7 +671,7 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Expand `~`, name every project, then validate.
+    /// Expand `~`, then validate.
     pub fn finish(&mut self) -> Result<()> {
         self.server.data_dir = expand(&self.server.data_dir);
         for w in &mut self.workspaces {
@@ -684,7 +679,7 @@ impl Config {
                 .projects()
                 .into_iter()
                 .map(|p| {
-                    ProjectEntry::Named(Project {
+                    ProjectEntry::Full(Project {
                         path: expand(&p.path),
                         ..p
                     })
@@ -722,28 +717,13 @@ impl Config {
         };
         let mut ws_names = std::collections::HashSet::new();
         for w in &self.workspaces {
-            let mut project_names = std::collections::HashSet::new();
             ok_desc(&format!("workspace '{}'", w.name), &w.description)?;
-            if !valid_name(&w.name) || !ws_names.insert(&w.name) {
-                bail!(
-                    "workspace '{}': names must be unique and use letters, digits, '-', '_', '.'",
-                    w.name
-                );
-            }
-            if w.projects.is_empty() {
-                bail!("workspace '{}' has no projects", w.name);
+            check_name(&w.name)?;
+            if !ws_names.insert(w.name.to_ascii_lowercase()) {
+                bail!("workspace '{}' is defined twice", w.name);
             }
             for p in w.projects() {
-                ok_desc(&format!("project '{}'", p.name), &p.description)?;
-                if !valid_name(&p.name) || !project_names.insert(p.name.clone()) {
-                    bail!(
-                        "project '{}' (workspace '{}'): project names must be unique in a \
-                         workspace and use letters, digits, '-', '_', '.'; \
-                         give one a name: {{ name = \"x\", path = \"...\" }}",
-                        p.name,
-                        w.name
-                    );
-                }
+                ok_desc(&format!("project {}", p.path.display()), &p.description)?;
                 if !p.path.is_absolute() {
                     bail!("project path {} must be absolute", p.path.display());
                 }
@@ -832,12 +812,26 @@ impl Config {
 
 pub const MAX_DESCRIPTION: usize = 200;
 
-/// Workspace and project names: letters, digits, '-', '_', '.'; at most 40.
-pub fn valid_name(n: &str) -> bool {
-    !n.is_empty()
-        && n.len() <= 40
+/// Words the CLI uses after `workspace`, so no workspace may have them as names.
+const RESERVED_NAMES: &[&str] = &["add", "list", "help"];
+
+/// Workspace names: an ASCII letter, then ASCII letters, digits, '-', '_';
+/// at most 40, unique ignoring case.
+pub fn check_name(n: &str) -> Result<()> {
+    let ok = n.len() <= 40
+        && n.starts_with(|c: char| c.is_ascii_alphabetic())
         && n.chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if !ok {
+        bail!(
+            "workspace name '{n}': start with a letter, then letters a-z, digits, '-' or '_' \
+             (no spaces, at most 40)"
+        );
+    }
+    if RESERVED_NAMES.contains(&n.to_ascii_lowercase().as_str()) {
+        bail!("workspace name '{n}' is reserved");
+    }
+    Ok(())
 }
 
 /// Rules every workspace inherits. Global git options (-c, -C, --git-dir…)
@@ -887,12 +881,22 @@ mod tests {
     }
 
     #[test]
-    fn project_names_are_unique_per_workspace() {
-        let two = "[[workspace]]\nname='w1'\nprojects=['/x/api']\n[[workspace]]\nname='w2'\nprojects=['/y/api']\n";
+    fn workspace_names_and_projects() {
+        let two = "[[workspace]]\nname='w1'\nprojects=['/x/api']\n[[workspace]]\nname='w2'\nprojects=['/x/api']\n";
         assert!(parse(two).is_ok());
-        assert!(parse("[[workspace]]\nname='w'\nprojects=['/x/api','/y/api']\n").is_err());
-        assert!(parse("[[workspace]]\nname='w'\nprojects=[]\n").is_err());
+        assert!(parse("[[workspace]]\nname='w'\n").is_ok());
+        assert!(
+            parse("[[workspace]]\nname='w'\nprojects=[{path='/x', description='d'}]\n").is_ok()
+        );
+        assert!(parse("[[workspace]]\nname='w'\nprojects=[{name='a', path='/x'}]\n").is_err());
         assert!(parse("[[workspace]]\nname='w'\npath='/x'\nprojects=['/x']\n").is_err());
+        assert!(parse("[[workspace]]\nname='W'\n[[workspace]]\nname='w'\n").is_err());
+        for bad in ["my ws", "1x", "x.y", "dự-án", "list", "", &"a".repeat(41)] {
+            assert!(check_name(bad).is_err(), "{bad}");
+        }
+        for good in ["api", "Client-A", "x_1"] {
+            assert!(check_name(good).is_ok(), "{good}");
+        }
     }
 
     #[test]

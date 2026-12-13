@@ -16,7 +16,7 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 
 | Module | Role |
 |---|---|
-| `main.rs` | CLI: `init`, `serve`, `check`, `workspace`, `project`, `command`, `passwd`, `connectors list\|revoke`, `lock`, `unlock`, `memory` |
+| `main.rs` | CLI: `init`, `serve`, `check`, `workspace` (with `workspace <name> project`), `command`, `passwd`, `connectors list\|revoke`, `lock`, `unlock`, `memory` |
 | `admin.rs` | `ConfigDoc`: config edits for the CLI with `toml_edit` (comments kept), validated before an atomic save |
 | `ui.rs` | CLI bold/dim (tty only, `NO_COLOR`), plain status lines and `note:`, log format |
 | `config.rs` | TOML config, validation, machine-sized limits, command layering |
@@ -43,11 +43,11 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 - `initialize` instructions are four fixed steps plus the granted workspaces (description, projects with kind and description, programs), so the agent starts without exploring and never guesses whether it must pick.
 ## Paths
 
-- `@name/...` picks a project; an absolute path must already be inside one.
-- No project is the default. With one, a relative path is under it. With several, it goes to the one where it exists (for a new path, the deepest existing ancestor); otherwise `PathError::PickRoot` lists the names.
+- Projects have no names. `PathGuard` keeps their canonical paths and a base: the deepest folder holding all of them (the project itself when there is one). A relative path is joined to the base; an absolute path is taken as is. Either must land inside a project; for a relative path outside every project with several projects, `PathError::PickProject` lists them (`api/, web/`).
+- Output paths are relative to the base (absolute when the base is `/`), so every shown path can be passed back. No project is the default.
 - `..` is resolved lexically, then the result is canonicalized and must still be inside a project; for a new path the nearest existing ancestor is canonicalized.
 - Deny globs are checked against the requested and the resolved path. The data dir and config file are always protected.
-- `tools::Scope` covers every project of the workspace when a listing or search has no path. With several projects, output paths are `@name/rel`.
+- `tools::Scope` covers every project of the workspace when a listing or search has no path (with several, the base itself is not a project).
 
 ## Commands (`tools/exec.rs`)
 

@@ -22,12 +22,22 @@ Then restart the server (`sudo systemctl restart workbench-mcp` with systemd).
 ## First setup
 
 ```bash
-workbench-mcp init --public-url https://workbench.your-domain.com --project ~/code/api --project ~/code/web
+workbench-mcp init --public-url https://workbench.your-domain.com
 ```
 
-- `--project` is a folder agents may work in; repeat it. Projects are named after their folder. They go into one workspace, `main` (`--workspace` to name it, `--mode rw` to allow edits). Add more later with `workbench-mcp workspace add` ([configuration](configuration.md#editing-from-the-cli)).
+- `init` writes the config with the public URL only; it creates no workspace.
 - You type a password of at least 12 characters. Only its Argon2id hash is stored.
 - The command prints a TOTP `secret:` line and an `otpauth://` URL. In your authenticator app (Aegis, Google Authenticator, 1Password…) add an account, choose manual entry and paste the secret. The app then shows the 6-digit code the approval page asks for. If you lose it, `workbench-mcp passwd` makes a new one.
+
+Then create a workspace, name it yourself, and add its projects (folders agents may work in):
+
+```bash
+workbench-mcp workspace add personal --mode read_write
+workbench-mcp workspace personal project add ~/code/api
+workbench-mcp workspace personal project add ~/code/web
+```
+
+More in [configuration](configuration.md#editing-from-the-cli). Until a workspace exists the server runs but the approval page has nothing to grant.
 
 Files it creates:
 
@@ -38,7 +48,7 @@ Files it creates:
 | `~/.local/share/workbench-mcp/state.json` | OAuth clients and token hashes (a leaked file gives no usable token) |
 | `~/.local/share/workbench-mcp/audit.log` | who called which tool on which path or command; no file contents or tokens |
 
-The default is `mode = "read_only"`. `workbench-mcp workspace set <name> --mode rw` lets agents edit files and run write commands (git add, commit…). Every workspace gets the standard git rules; to allow `cargo test`, `npm test` and the like, `workbench-mcp command add cargo -w <name> --sub test,build,check` ([commands](commands.md)) after reading the [threat model](security.md#threat-model).
+The default is `mode = "read_only"`. `workbench-mcp workspace <name> set --mode rw` lets agents edit files and run write commands (git add, commit…). Every workspace gets the standard git rules; to allow `cargo test`, `npm test` and the like, `workbench-mcp command add cargo -w <name> --sub test,build,check` ([commands](commands.md)) after reading the [threat model](security.md#threat-model).
 
 ## Run locally
 
