@@ -22,8 +22,8 @@ To change what a connector may see: `workbench-mcp connectors revoke <id>`, then
 
 A connector is granted one or more workspaces. Each agent session works in exactly one:
 
-- One granted: it is the session's at once, and `initialize` instructions describe it (description, projects with kind and description, programs it may run).
-- Several: the instructions list them and the agent calls `use_workspace {name}` first, picking from the owner's prompt. Until then other tools return the same list. The pick is fixed: picking another returns an error, and a new session picks again. This keeps the agent from weighing workspaces or commands on every call.
+- The same rule holds with one granted workspace or many, so there is no case to reason about. `initialize` instructions give four fixed steps (pick, read the owner's rules and recall, work, save) and list the granted workspaces: description, projects with kind and description, programs it may run. The list is in config order; no workspace or project is marked as preferred.
+- The agent's first call is `use_workspace {name}`, picking from the owner's prompt (or asking if it is unclear). Until then every other tool returns the list. The pick is fixed: picking another returns an error, and a new session picks again. This keeps the agent from weighing workspaces or commands on every call.
 - After a server restart the agent picks again; a removed or no longer granted workspace must be picked anew.
 
 ## Paths
@@ -42,7 +42,7 @@ Inside the workspace, no project is the default.
 | Tool | What it does | read_only |
 |---|---|---|
 | `server_info` | the session's workspace: projects with paths, mode, allowed commands with subcommands; limits | ✓ |
-| `use_workspace` | pick the session's workspace (listed only when several are granted) | ✓ |
+| `use_workspace` | pick the session's workspace; always the first call | ✓ |
 | `agent_context` | the connected agent's instruction files (AGENTS.md, CLAUDE.md, rules, skills, memory) | ✓ |
 | `session_memory` | this connector's notes on its past sessions in this workspace: `recall`, `get`, `save`, `forget` | ✓ |
 | `list_dir` | compact tree with `depth`, `max_entries` | ✓ |

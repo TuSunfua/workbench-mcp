@@ -1,4 +1,4 @@
-//! Terminal output: colors only on a terminal without NO_COLOR, and the log format.
+//! Terminal output: bold and dim only, on a terminal without NO_COLOR, and the log format.
 
 use std::io::IsTerminal;
 use std::sync::OnceLock;
@@ -22,24 +22,14 @@ pub fn bold(s: &str) -> String {
 pub fn dim(s: &str) -> String {
     paint("2", s)
 }
-pub fn green(s: &str) -> String {
-    paint("32", s)
-}
-pub fn yellow(s: &str) -> String {
-    paint("33", s)
-}
-pub fn cyan(s: &str) -> String {
-    paint("36", s)
-}
-
-/// "✓ msg" on stdout.
+/// A finished action, as a plain line on stdout.
 pub fn ok(msg: &str) {
-    println!("{} {msg}", green("✓"));
+    println!("{msg}");
 }
 
-/// "! msg" on stdout, for things worth a look.
+/// Something worth a look, marked "note:".
 pub fn note(msg: &str) {
-    println!("{} {msg}", yellow("!"));
+    println!("{} {msg}", bold("note:"));
 }
 
 /// Log lines: local time on a terminal, none under systemd (journald stamps

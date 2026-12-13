@@ -14,7 +14,7 @@ A single-binary MCP server (Rust 2021, MSRV 1.88, tokio + axum) that gives remot
 | `src/config.rs` | config schema, validation, defaults, `STANDARD_COMMANDS_TOML`, starter config |
 | `src/workspace.rs` | workspaces, projects, `describe`, live reload |
 | `src/admin.rs` | config edits for the CLI (`toml_edit`) |
-| `src/ui.rs` | CLI colours and log format |
+| `src/ui.rs` | CLI output style (bold/dim only) and log format |
 | `src/server.rs` | `AppState`, router, Host/Origin guard, revocation file, shutdown |
 | `src/mcp.rs` | JSON-RPC over `/mcp`, sessions and their workspace pick, `INSTRUCTIONS` |
 | `src/oauth/` | authorization server, approval page (`mod.rs`), token store (`store.rs`), password + TOTP (`secrets.rs`) |

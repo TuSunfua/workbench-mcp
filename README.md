@@ -27,7 +27,7 @@ workbench-mcp serve
 
 ## Workspaces and projects
 
-A **project** is a folder an agent may work in. A **workspace** groups projects with one mode (`read_only` / `read_write`), one command allowlist and a short description. When you approve a connector you tick the workspaces it may use; it never sees the others. Each agent session then works in **one** workspace, fixed for the session: picked at once if only one is granted, otherwise by the agent's first call. Inside it, files are `@project/path`. The same folder may be in several workspaces.
+A **project** is a folder an agent may work in. A **workspace** groups projects with one mode (`read_only` / `read_write`), one command allowlist and a short description. When you approve a connector you tick the workspaces it may use; it never sees the others. Each agent session then works in **one** workspace, fixed for the session and picked by the agent's first call (`use_workspace`), whether one workspace is granted or several. Inside it, files are `@project/path`. The same folder may be in several workspaces.
 
 ```toml
 [[workspace]]

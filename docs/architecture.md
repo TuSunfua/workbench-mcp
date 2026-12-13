@@ -18,7 +18,7 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 |---|---|
 | `main.rs` | CLI: `init`, `serve`, `check`, `workspace`, `project`, `command`, `passwd`, `connectors list\|revoke`, `lock`, `unlock`, `memory` |
 | `admin.rs` | `ConfigDoc`: config edits for the CLI with `toml_edit` (comments kept), validated before an atomic save |
-| `ui.rs` | CLI colours (tty only, `NO_COLOR`), `✓`/`!` lines, log format |
+| `ui.rs` | CLI bold/dim (tty only, `NO_COLOR`), plain status lines and `note:`, log format |
 | `config.rs` | TOML config, validation, machine-sized limits, command layering |
 | `workspace.rs` | `Workspace` (canonical projects with kind, `CommandPolicy`, `PathGuard`, `describe`) and `Workspaces` (a swappable snapshot, reloaded when the config file changes) |
 | `server.rs` | shared state (`App`), router, icons, guard middleware, security headers, graceful shutdown, `auth.toml` reload on change |
@@ -37,10 +37,10 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 - Config: workspaces → projects. Project names are unique per workspace; projects of one workspace never overlap. One folder may sit in several workspaces, each with its own mode and commands.
 - `Workspaces` holds an `Arc` snapshot behind a `RwLock`. At most once a second a request checks the config file's mtime; on change it loads and validates the file and swaps the snapshot. A broken file keeps the old snapshot and logs a warning; changes outside workspaces, commands, `[deny]` and `[limits]` are logged as needing a restart. Running jobs and calls keep the `Arc<Workspace>` they started with.
 - Approval: the owner ticks workspaces on `/authorize`; the grant (names) is stored on the code, refresh and access records of that token family.
-- Request: `mcp::handle` builds a `Caller` (granted workspaces from the current snapshot, session id, the session's workspace if picked). With one granted workspace it is the session's at once. With several, only `server_info` and `use_workspace` work until the agent picks; the pick is stored on the MCP session and cannot change (a new session picks again). A pick that is no longer granted is dropped. Picks live in memory, so after a restart the agent picks again.
+- Request: `mcp::handle` builds a `Caller` (granted workspaces from the current snapshot, session id, the session's workspace if picked). Every session starts with no workspace, even with one granted; only `server_info` and `use_workspace` work until the agent picks; the pick is stored on the MCP session and cannot change (a new session picks again). A pick that is no longer granted is dropped. Picks live in memory, so after a restart the agent picks again.
 - `tools::call` then builds `ToolCtx {app, ws, client_id, family, sid}`. Tools only see `ws.guard` and `ws.policy`.
-- Tool listing: write tools appear if a granted workspace (or the picked one) is `read_write`; command tools if one allows a program; `use_workspace` only with several granted.
-- `initialize` instructions name the workspace (description, projects with kind and description, programs), or list the granted ones and ask for a pick, so the agent starts without exploring.
+- Tool listing: write tools appear if a granted workspace (or the picked one) is `read_write`; command tools if one allows a program; `use_workspace` always.
+- `initialize` instructions are four fixed steps plus the granted workspaces (description, projects with kind and description, programs), so the agent starts without exploring and never guesses whether it must pick.
 ## Paths
 
 - `@name/...` picks a project; an absolute path must already be inside one.

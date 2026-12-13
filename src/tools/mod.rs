@@ -88,14 +88,14 @@ const DEFS: &[Def] = &[
         name: "server_info",
         write: false,
         destructive: false,
-        desc: "This session's workspace: projects (@name = path), mode, allowed commands with subcommands; limits.",
+        desc: "This session's workspace: project paths, mode, commands with subcommands, limits.",
         schema: || json!({"type":"object","properties":{}}),
     },
     Def {
         name: "use_workspace",
         write: false,
         destructive: false,
-        desc: "Pick the workspace this session works in, before other tools. Fixed for the session.",
+        desc: "Call first: pick this session's workspace by name. Fixed for the session.",
         schema: || json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}),
     },
     Def {
@@ -104,7 +104,7 @@ const DEFS: &[Def] = &[
         destructive: false,
         desc: "The owner's instructions for your agent (CLAUDE.md, AGENTS.md, rules, skills). Read once at the start; follow them.",
         schema: || json!({"type":"object","properties":{
-            "agent":{"type":"string","description":"profile (claude, codex, gemini…); auto-detected"},
+            "agent":{"type":"string","description":"claude, codex, gemini…; auto-detected"},
             "path":{"type":"string","description":"dir you work in"},
             "file":{"type":"string","description":"load one listed file"}}}),
     },
@@ -112,7 +112,7 @@ const DEFS: &[Def] = &[
         name: "session_memory",
         write: false,
         destructive: false,
-        desc: "Your private notes on past sessions here. recall (default) at the start; save before you finish (title, summary, open items, files; no code or secrets); get/forget by id.",
+        desc: "Your notes on past sessions here. recall (default) at the start; save before you finish (title, summary, open items, files; no code or secrets).",
         schema: || json!({"type":"object","properties":{
             "action":{"type":"string","enum":["recall","get","save","forget"]},
             "id":{"type":"integer"},
@@ -141,13 +141,13 @@ const DEFS: &[Def] = &[
         desc: "Symbols with line numbers, for a file or a dir's source files; then read_file only the lines you need.",
         schema: || json!({"type":"object","properties":{
             "path":{"type":"string","description":"file or dir, default '.'"},
-            "glob":{"type":"string","description":"filter files in a dir, e.g. '*.rs'"}}}),
+            "glob":{"type":"string","description":"e.g. '*.rs'"}}}),
     },
     Def {
         name: "read_file",
         write: false,
         destructive: false,
-        desc: "Read lines as 'N|text'; the header has the file's sha256. Page with offset/limit.",
+        desc: "Read lines as 'N|text'; header has the sha256. Page with offset/limit.",
         schema: || json!({"type":"object","required":["path"],"properties":{
             "path":{"type":"string"},
             "offset":{"type":"integer","description":"first line, 1-based"},
@@ -165,7 +165,7 @@ const DEFS: &[Def] = &[
             "glob":{"type":"string","description":"e.g. '*.rs'"},
             "literal":{"type":"boolean"},
             "ignore_case":{"type":"boolean"},
-            "context":{"type":"integer","description":"lines around, max 10"},
+            "context":{"type":"integer","description":"max 10"},
             "max_results":{"type":"integer","description":"default 100"},
             "files_only":{"type":"boolean"},
             "hidden":{"type":"boolean"}}}),
@@ -185,7 +185,7 @@ const DEFS: &[Def] = &[
         name: "edit_file",
         write: true,
         destructive: false,
-        desc: "Replace exact text in a file, atomically. old_string must match once unless replace_all; edits[] for several. expect_sha256 refuses a file changed since you read it.",
+        desc: "Replace exact text in a file, atomically. old_string must match once unless replace_all; edits[] for several. expect_sha256 guards against changes since read_file.",
         schema: || json!({"type":"object","required":["path"],"properties":{
             "path":{"type":"string"},
             "old_string":{"type":"string"},
@@ -204,7 +204,7 @@ const DEFS: &[Def] = &[
         desc: "Apply a unified diff (many files) atomically: every hunk matches or nothing is written. Adds, deletes, renames (git diff -M) OK; no binaries.",
         schema: || json!({"type":"object","required":["patch"],"properties":{
             "patch":{"type":"string"},
-            "dir":{"type":"string","description":"base dir, e.g. '@project'"},
+            "dir":{"type":"string","description":"base dir"},
             "expect_sha256":{"type":"object","additionalProperties":{"type":"string"},"description":"path: sha256 prefix"},
             "dry_run":{"type":"boolean"}}}),
     },
@@ -220,7 +220,7 @@ const DEFS: &[Def] = &[
         name: "write_file",
         write: true,
         destructive: true,
-        desc: "Create a file (and parents). overwrite=true to replace; prefer edit_file for changes.",
+        desc: "Create a file (and parents). overwrite=true to replace.",
         schema: || json!({"type":"object","required":["path","content"],"properties":{
             "path":{"type":"string"},
             "content":{"type":"string"},
@@ -254,7 +254,7 @@ const DEFS: &[Def] = &[
         name: "read_output",
         write: false,
         destructive: false,
-        desc: "Wait for (wait_secs), stop, or page (offset/limit) a run_command by id. No id: list your recent commands.",
+        desc: "Wait for, stop or page a run_command by id. No id: list recent commands.",
         schema: || json!({"type":"object","properties":{
             "id":{"type":"integer"},
             "wait_secs":{"type":"integer"},
@@ -273,7 +273,6 @@ fn available(def: &Def, c: &Caller) -> bool {
         None => c.granted.iter().any(|w| f(w)),
     };
     match def.name {
-        "use_workspace" => c.granted.len() > 1,
         "run_command" | "read_output" => any(Workspace::has_commands),
         "agent_context" => c.app.cfg.context.enabled,
         "session_memory" => c.app.cfg.memory.enabled,
@@ -397,16 +396,21 @@ pub fn paths_rule(w: &Workspace) -> String {
     }
 }
 
-/// What to tell an agent before it has picked a workspace.
-pub fn pick_hint(c: &Caller) -> String {
-    let mut s = String::from(
-        "Pick the workspace for this task with use_workspace before other tools; \
-         it stays fixed for this session:\n",
-    );
+/// The workspaces this caller may pick from.
+pub fn workspace_list(c: &Caller) -> String {
+    let mut s = String::from("Workspaces:\n");
     for w in &c.granted {
         s.push_str(&w.describe(false));
     }
     s
+}
+
+/// What a tool says before a workspace is picked.
+fn pick_hint(c: &Caller) -> String {
+    format!(
+        "call use_workspace first; it stays fixed for this session. {}",
+        workspace_list(c)
+    )
 }
 
 fn server_info(c: &Caller) -> String {
@@ -456,10 +460,7 @@ pub async fn call(caller: &Caller, name: &str, args: Value) -> (String, bool) {
         _ => {}
     }
     let Some(ws) = caller.ws.clone() else {
-        return (
-            format!("error: no workspace picked yet. {}", pick_hint(caller)),
-            true,
-        );
+        return (format!("error: {}", pick_hint(caller)), true);
     };
     let ctx = &ToolCtx {
         app: caller.app.clone(),

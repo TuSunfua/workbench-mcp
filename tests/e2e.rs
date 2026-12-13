@@ -108,8 +108,38 @@ fn form(pairs: &[(&str, &str)]) -> String {
 }
 
 async fn rpc(app: &axum::Router, token: &str, method: &str, params: Value) -> Value {
+    rpc_in(app, token, None, method, params).await
+}
+
+async fn rpc_in(
+    app: &axum::Router,
+    token: &str,
+    sid: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Value {
     let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
-    let (s, _, b) = send(
+    let mut r = req("POST", "/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if let Some(s) = sid {
+        r = r.header("mcp-session-id", s);
+    }
+    let (s, _, b) = send(app, r.body(Body::from(body.to_string())).unwrap()).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    serde_json::from_str(&b).unwrap()
+}
+
+/// A session per token that has picked the token's only workspace, as an
+/// agent would on its first call. `None` if the token cannot open one.
+async fn picked_session(app: &axum::Router, token: &str) -> Option<String> {
+    static SESSIONS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    if let Some((_, sid)) = SESSIONS.lock().unwrap().iter().find(|(t, _)| t == token) {
+        return Some(sid.clone());
+    }
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+    let (s, h, b) = send(
         app,
         req("POST", "/mcp")
             .header("authorization", format!("Bearer {token}"))
@@ -119,14 +149,45 @@ async fn rpc(app: &axum::Router, token: &str, method: &str, params: Value) -> Va
             .unwrap(),
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    serde_json::from_str(&b).unwrap()
+    if s != StatusCode::OK {
+        return None;
+    }
+    let sid = h.get("mcp-session-id")?.to_str().ok()?.to_string();
+    pick_only(app, token, &sid, &b).await;
+    SESSIONS
+        .lock()
+        .unwrap()
+        .push((token.to_string(), sid.clone()));
+    Some(sid)
+}
+
+/// Pick the workspace when the initialize response lists exactly one.
+async fn pick_only(app: &axum::Router, token: &str, sid: &str, init_body: &str) {
+    let v: Value = serde_json::from_str(init_body).unwrap();
+    let instr = v["result"]["instructions"].as_str().unwrap_or_default();
+    let names: Vec<&str> = instr
+        .lines()
+        .filter(|l| !l.starts_with(' ') && l.contains(" (read_"))
+        .filter_map(|l| l.split(" (").next())
+        .collect();
+    if let [only] = names.as_slice() {
+        rpc_in(
+            app,
+            token,
+            Some(sid),
+            "tools/call",
+            json!({"name":"use_workspace","arguments":{"name":only}}),
+        )
+        .await;
+    }
 }
 
 async fn tool(app: &axum::Router, token: &str, name: &str, args: Value) -> (String, bool) {
-    let v = rpc(
+    let sid = picked_session(app, token).await;
+    let v = rpc_in(
         app,
         token,
+        sid.as_deref(),
         "tools/call",
         json!({"name": name, "arguments": args}),
     )
@@ -1227,7 +1288,15 @@ async fn stool(e: &Env, token: &str, sid: &str, name: &str, args: Value) -> (Str
     )
 }
 
+/// A new session that has picked the only granted workspace.
 async fn init(e: &Env, token: &str) -> String {
+    let (sid, body) = init_bare(e, token).await;
+    pick_only(&e.app, token, &sid, &body).await;
+    sid
+}
+
+/// A new session, nothing picked; returns (session id, initialize body).
+async fn init_bare(e: &Env, token: &str) -> (String, String) {
     let (s, h, b) = mcp_raw(
         e,
         token,
@@ -1236,11 +1305,13 @@ async fn init(e: &Env, token: &str) -> String {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    h.get("mcp-session-id")
+    let sid = h
+        .get("mcp-session-id")
         .unwrap()
         .to_str()
         .unwrap()
-        .to_string()
+        .to_string();
+    (sid, b)
 }
 
 #[tokio::test]
@@ -1597,8 +1668,40 @@ async fn each_session_works_in_one_workspace() {
     std::fs::write(two.join("notes.md"), "# Two\n").unwrap();
     let abs = e.ws.join("src/lib.rs").canonicalize().unwrap();
 
-    // One workspace granted: it is the session's, nothing to pick.
+    // One workspace granted: the session still picks it first, like any other.
     let (_, only_main, _) = connect_with(&e, 0, &[("ws_main", "on")]).await;
+    let (sid, body) = init_bare(&e, &only_main).await;
+    assert!(body.contains("1. use_workspace"), "{body}");
+    let (txt, err) = stool(
+        &e,
+        &only_main,
+        &sid,
+        "read_file",
+        json!({"path":"src/lib.rs"}),
+    )
+    .await;
+    assert!(
+        err && txt.contains("call use_workspace first") && txt.contains("main (read_write)"),
+        "{txt}"
+    );
+    let (txt, err) = stool(
+        &e,
+        &only_main,
+        &sid,
+        "use_workspace",
+        json!({"name":"main"}),
+    )
+    .await;
+    assert!(!err && txt.starts_with("Working in main"), "{txt}");
+    let (txt, err) = stool(
+        &e,
+        &only_main,
+        &sid,
+        "read_file",
+        json!({"path":"src/lib.rs"}),
+    )
+    .await;
+    assert!(!err && txt.contains("hello"), "{txt}");
     let (txt, _) = tool(&e.app, &only_main, "server_info", json!({})).await;
     assert!(
         txt.starts_with("main (read_write)") && !txt.contains("other"),
@@ -1659,7 +1762,7 @@ async fn each_session_works_in_one_workspace() {
         json!({"path":"@two/notes.md"}),
     )
     .await;
-    assert!(err && txt.contains("no workspace picked"), "{txt}");
+    assert!(err && txt.contains("call use_workspace first"), "{txt}");
     let (txt, err) = stool(&e, &both, &sid, "use_workspace", json!({"name":"other"})).await;
     assert!(
         !err && txt.starts_with("Working in other (read_only)"),

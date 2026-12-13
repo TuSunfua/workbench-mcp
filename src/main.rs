@@ -491,11 +491,6 @@ fn init(
 /// A workspace as a short block; `full` lists each program's subcommands.
 fn print_workspace(w: &Workspace, full: bool) {
     let mode = mode_str(w.mode);
-    let mode = if w.writable() {
-        ui::green(mode)
-    } else {
-        ui::cyan(mode)
-    };
     let desc = w
         .description
         .as_deref()

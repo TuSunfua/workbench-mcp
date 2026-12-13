@@ -16,10 +16,11 @@ use crate::workspace::Workspace;
 
 pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Tools act on the owner's Linux machine. Start with agent_context \
-(the owner's rules; follow them) and session_memory (recall). Find code with outline, search, find_files; \
-read_file only the lines you need. Edit with edit_file or apply_patch; file_op moves, copies, deletes. \
-Before you finish, session_memory save.";
+const INSTRUCTIONS: &str = "Tools act on the owner's Linux machine. Every session:
+1. use_workspace: the one the owner's request is about (list below; if unclear, ask). Fixed for the session.
+2. agent_context (the owner's rules; follow them) and session_memory (recall).
+3. Find code with outline, search, find_files; read_file only the lines you need. Edit with edit_file or apply_patch; file_op moves, copies, deletes. run_command runs only the listed programs; if refused, ask the owner instead of working around it.
+4. Before you finish, session_memory save.";
 
 const MAX_MCP_SESSIONS: usize = 10_000;
 const MCP_SESSION_IDLE: u64 = 7 * 86_400;
@@ -213,10 +214,7 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
         new_sid = Some(s);
         picked = None;
     }
-    let ws = match granted.as_slice() {
-        [only] => Some(Arc::clone(only)),
-        _ => picked.and_then(|p| granted.iter().find(|w| w.name == p).cloned()),
-    };
+    let ws = picked.and_then(|p| granted.iter().find(|w| w.name == p).cloned());
     let ctx = Caller {
         app: app.clone(),
         client_id: rec.client_id,
@@ -357,17 +355,10 @@ async fn process(ctx: &Caller, msg: Value) -> Option<Value> {
     })
 }
 
-/// The fixed text plus this caller's workspace (or the list to pick from).
+/// The fixed steps plus the granted workspaces. A session always starts
+/// with no workspace, so the agent's first call is the same everywhere.
 fn instructions(c: &Caller) -> String {
-    let ws = match &c.ws {
-        Some(w) => format!(
-            "Workspace, fixed for this session: {}{}",
-            w.describe(false),
-            crate::tools::paths_rule(w)
-        ),
-        None => crate::tools::pick_hint(c),
-    };
-    format!("{INSTRUCTIONS}\n{ws}")
+    format!("{INSTRUCTIONS}\n{}", crate::tools::workspace_list(c))
 }
 
 fn tool_result(text: String, is_error: bool) -> Value {

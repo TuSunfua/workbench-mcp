@@ -49,7 +49,7 @@ subcommands = ["test"]
 - Every workspace needs at least one project. Project names are unique inside a workspace; the same folder may be in several workspaces (for example read-write in one, read-only in another).
 - Projects of one workspace may not overlap (one inside another), so every path resolves to one project.
 - A connector gets the workspaces ticked when the owner approved it. With only one workspace, it is granted without asking. Change a grant by revoking the connector (`workbench-mcp connectors revoke <id>`) and connecting again.
-- Each agent session works in one workspace. With one granted it is picked at once; with several, the agent's first call is `use_workspace`, and the pick holds until the session ends. Agents see the workspace's description, its projects (with a detected kind such as `rust` or `node` and their description) and the programs they may run, so they need not explore first.
+- Each agent session works in one workspace. The agent's first call is always `use_workspace`, even with one granted, and the pick holds until the session ends. Agents see the workspace's description, its projects (with a detected kind such as `rust` or `node` and their description) and the programs they may run, so they need not explore first.
 - Session memory is kept per workspace.
 
 ## Editing from the CLI
