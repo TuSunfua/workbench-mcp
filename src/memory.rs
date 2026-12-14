@@ -80,7 +80,8 @@ pub struct MemoryStore {
 
 /// File stem for a book key: not reversible to a client id, stable.
 pub fn book_id(key: &str) -> String {
-    crate::util::sha256_hex(key.as_bytes(), 8)
+    use sha2::Digest;
+    crate::util::short_id(&sha2::Sha256::digest(key.as_bytes()))
 }
 
 pub fn hash_sid(sid: &str) -> String {

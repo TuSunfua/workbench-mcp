@@ -223,7 +223,12 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     };
     let mut new_sid = None;
     if starts {
-        let s = crate::util::random_token(24);
+        let s = loop {
+            let s = crate::util::new_id();
+            if !crate::util::lock(&app.mcp_sessions).contains_key(&s) {
+                break s;
+            }
+        };
         let _ = touch_session(&app, &s, &rec.family);
         sid = Some(s.clone());
         new_sid = Some(s);

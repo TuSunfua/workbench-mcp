@@ -35,6 +35,28 @@ pub fn random_token(bytes: usize) -> String {
     URL_SAFE_NO_PAD.encode(buf)
 }
 
+/// Ids people read and type (connectors, sessions, memory books): 8
+/// characters without look-alikes (0/o, 1/l).
+const ID_CHARS: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+pub const ID_LEN: usize = 8;
+
+/// An id from the first 8 of `bytes` (32 symbols, so no modulo bias).
+pub fn short_id(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(ID_LEN)
+        .map(|b| ID_CHARS[usize::from(*b) % ID_CHARS.len()] as char)
+        .collect()
+}
+
+pub fn new_id() -> String {
+    short_id(&random_bytes(ID_LEN))
+}
+
+pub fn is_id(s: &str) -> bool {
+    s.len() == ID_LEN && s.bytes().all(|b| ID_CHARS.contains(&b))
+}
+
 pub fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
     rand::rngs::OsRng.fill_bytes(&mut buf);

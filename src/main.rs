@@ -503,7 +503,6 @@ fn grant_text(keys: &[String], current: &[String]) -> String {
 fn memory_cmd(dir: &std::path::Path, cmd: MemoryCmd) -> Result<()> {
     use workbench_mcp::memory::{detail, fmt_time, MemoryStore};
     let books = MemoryStore::list_books(dir);
-    let valid = |b: &str| b.len() == 16 && b.chars().all(|c| c.is_ascii_hexdigit());
     match cmd {
         MemoryCmd::List => {
             if books.is_empty() {
@@ -536,10 +535,8 @@ fn memory_cmd(dir: &std::path::Path, cmd: MemoryCmd) -> Result<()> {
         MemoryCmd::Clear { book, all } => {
             let targets: Vec<String> = match (book, all) {
                 (_, true) => books.iter().map(|(id, _)| id.clone()).collect(),
-                (Some(b), false) if valid(&b) => vec![b],
-                (Some(b), false) => {
-                    bail!("'{b}' is not a book id; see `workbench-mcp memory list`")
-                }
+                (Some(b), false) if books.iter().any(|(id, _)| *id == b) => vec![b],
+                (Some(b), false) => bail!("no book {b}; see `workbench-mcp memory list`"),
                 (None, false) => bail!("give a book id or --all"),
             };
             let mut n = 0;

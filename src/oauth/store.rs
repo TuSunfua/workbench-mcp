@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
-use crate::util::{lock, now_secs, random_token, sha256_b64};
+use crate::util::{is_id, lock, new_id, now_secs, random_token, sha256_b64, short_id};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Client {
@@ -118,21 +118,7 @@ const MAX_PENDING: usize = 1000;
 const KEEP_USED_REFRESH: usize = 8;
 /// Connectors (token families) kept per client; the oldest is revoked.
 const MAX_FAMILIES_PER_CLIENT: usize = 20;
-/// Connector ids: 8 characters without look-alikes (0/o, 1/l).
-const ID_CHARS: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
-const ID_LEN: usize = 8;
 
-fn connector_id(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .take(ID_LEN)
-        .map(|b| ID_CHARS[usize::from(*b) % ID_CHARS.len()] as char)
-        .collect()
-}
-
-fn is_connector_id(s: &str) -> bool {
-    s.len() == ID_LEN && s.bytes().all(|b| ID_CHARS.contains(&b))
-}
 
 impl Store {
     pub fn open(
@@ -157,8 +143,8 @@ impl Store {
             .map(|r| &mut r.family)
             .chain(p.access.values_mut().map(|a| &mut a.family));
         for f in families {
-            if !is_connector_id(f) {
-                *f = connector_id(&sha2::Sha256::digest(f.as_bytes()));
+            if !is_id(f) {
+                *f = short_id(&sha2::Sha256::digest(f.as_bytes()));
                 moved = true;
             }
         }
@@ -432,7 +418,7 @@ impl Store {
             }
         }
         let family = loop {
-            let id = connector_id(&crate::util::random_bytes(ID_LEN));
+            let id = new_id();
             if !g.p.refresh.values().any(|r| r.family == id) {
                 break id;
             }
@@ -747,10 +733,7 @@ mod tests {
         let (a, ta) = approve();
         let (b, tb) = approve();
         assert_ne!(a, b);
-        for id in [&a, &b] {
-            assert_eq!(id.len(), ID_LEN);
-            assert!(id.bytes().all(|x| ID_CHARS.contains(&x)));
-        }
+        assert!(is_id(&a) && is_id(&b));
         let list = s.connectors();
         assert_eq!(list.len(), 2);
         assert!(list.iter().all(|x| x.since > 0));
@@ -778,7 +761,7 @@ mod tests {
         s.save(&mut lock(&s.inner));
         let a = Store::open(Some(path.clone()), 3600, 3600, 5).unwrap();
         let id = a.validate_access(&t.access_token).unwrap().family;
-        assert!(is_connector_id(&id), "{id}");
+        assert!(is_id(&id), "{id}");
         let b = Store::open(Some(path), 3600, 3600, 5).unwrap();
         assert_eq!(b.connectors()[0].id, id);
     }
