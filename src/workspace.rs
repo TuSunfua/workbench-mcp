@@ -198,9 +198,11 @@ impl Histories {
                 base: base.clone(),
                 ..Default::default()
             });
-            if h.id.is_empty() {
-                h.id = crate::util::random_token(6);
-            }
+            h.id = if h.id.is_empty() {
+                crate::util::new_id()
+            } else {
+                crate::util::upgrade_id(&h.id)
+            };
             let push = |h: &mut History, kind, path: &Path, was: Option<PathBuf>| {
                 h.rev += 1;
                 h.changes.push(Change {
@@ -819,6 +821,12 @@ mod tests {
         let x = first.get("x").unwrap();
         assert!(x.changes.is_empty() && x.rev == 0);
         let id = x.id.clone();
+        assert!(crate::util::is_id(&id), "{id}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace(&id, "Ab-9_xYz")).unwrap();
+        let old = Workspaces::new(&ws(&["a"]), None, Some(&file)).unwrap();
+        let id = crate::util::upgrade_id("Ab-9_xYz");
+        assert_eq!(old.get("x").unwrap().id, id, "old ids are upgraded");
 
         let second = Workspaces::new(&ws(&["a", "b"]), None, Some(&file)).unwrap();
         let x = second.get("x").unwrap();

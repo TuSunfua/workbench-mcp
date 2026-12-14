@@ -57,6 +57,25 @@ pub fn is_id(s: &str) -> bool {
     s.len() == ID_LEN && s.bytes().all(|b| ID_CHARS.contains(&b))
 }
 
+/// An id from before 8-character ids, mapped to one: the same in every
+/// process, so files moved at different times still agree.
+pub fn upgrade_id(old: &str) -> String {
+    use sha2::Digest;
+    if is_id(old) {
+        old.to_string()
+    } else {
+        short_id(&sha2::Sha256::digest(old.as_bytes()))
+    }
+}
+
+/// `name@id` with an old workspace id upgraded.
+pub fn upgrade_grant(key: &str) -> String {
+    match key.rsplit_once('@') {
+        Some((name, id)) if !is_id(id) => format!("{name}@{}", upgrade_id(id)),
+        _ => key.to_string(),
+    }
+}
+
 pub fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
     rand::rngs::OsRng.fill_bytes(&mut buf);

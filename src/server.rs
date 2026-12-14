@@ -356,7 +356,7 @@ fn apply_connector_changes(app: &AppState) {
                 }
             }
             (Some("grant"), Some(id)) => {
-                let keys: Vec<String> = words.take(256).map(String::from).collect();
+                let keys: Vec<String> = words.take(256).map(crate::util::upgrade_grant).collect();
                 if !keys.is_empty() && app.store.set_workspaces(id, &keys) {
                     app.audit
                         .log("grant", json!({"connector": id, "workspaces": keys}));

@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
 
-use crate::util::{is_id, lock, new_id, now_secs, random_token, sha256_b64, short_id};
+use crate::util::{
+    is_id, lock, new_id, now_secs, random_token, sha256_b64, upgrade_grant, upgrade_id,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Client {
@@ -133,18 +134,29 @@ impl Store {
             }
             _ => Persisted::default(),
         };
-        // Families from before connector ids get a short id derived from the
-        // old one, the same in every process.
+        // Connector and workspace ids from before 8-character ids are
+        // upgraded the same way in every process.
         let mut moved = false;
-        let families = p
+        let recs = p
             .refresh
             .values_mut()
-            .map(|r| &mut r.family)
-            .chain(p.access.values_mut().map(|a| &mut a.family));
-        for f in families {
+            .map(|r| (&mut r.family, &mut r.workspaces))
+            .chain(
+                p.access
+                    .values_mut()
+                    .map(|a| (&mut a.family, &mut a.workspaces)),
+            );
+        for (f, ws) in recs {
             if !is_id(f) {
-                *f = short_id(&sha2::Sha256::digest(f.as_bytes()));
+                *f = upgrade_id(f);
                 moved = true;
+            }
+            for k in ws.iter_mut() {
+                let up = upgrade_grant(k);
+                if up != *k {
+                    *k = up;
+                    moved = true;
+                }
             }
         }
         let store = Self {
@@ -208,8 +220,14 @@ impl Store {
     ) -> Result<Client, &'static str> {
         let mut g = lock(&self.inner);
         self.make_room(&mut g)?;
+        let client_id = loop {
+            let id = new_id();
+            if !g.p.clients.contains_key(&id) {
+                break id;
+            }
+        };
         let client = Client {
-            client_id: format!("wb_{}", random_token(18)),
+            client_id,
             client_name: client_name.map(|n| n.chars().take(100).collect()),
             redirect_uris,
             created_at: now_secs(),
@@ -741,23 +759,29 @@ mod tests {
     }
 
     #[test]
-    fn old_families_get_stable_short_ids() {
+    fn old_ids_get_stable_short_ids() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         let s = Store::open(Some(path.clone()), 3600, 3600, 5).unwrap();
         let (_, t) = flow(&s);
         for r in lock(&s.inner).p.refresh.values_mut() {
             r.family = "Old-family_id12".into();
+            r.workspaces = vec!["api@Ab-9_xYz".into()];
         }
         for a in lock(&s.inner).p.access.values_mut() {
             a.family = "Old-family_id12".into();
+            a.workspaces = vec!["api@Ab-9_xYz".into()];
         }
         s.save(&mut lock(&s.inner));
         let a = Store::open(Some(path.clone()), 3600, 3600, 5).unwrap();
-        let id = a.validate_access(&t.access_token).unwrap().family;
-        assert!(is_id(&id), "{id}");
+        let rec = a.validate_access(&t.access_token).unwrap();
+        assert!(is_id(&rec.family), "{}", rec.family);
+        let want = format!("api@{}", upgrade_id("Ab-9_xYz"));
+        assert_eq!(rec.workspaces, vec![want.clone()]);
         let b = Store::open(Some(path), 3600, 3600, 5).unwrap();
-        assert_eq!(b.connectors()[0].id, id);
+        assert_eq!(b.connectors()[0].id, rec.family);
+        assert_eq!(b.connectors()[0].workspaces, vec![want]);
+        assert!(is_id(&b.connectors()[0].client.client_id));
     }
 
     #[test]

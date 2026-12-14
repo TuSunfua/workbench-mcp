@@ -40,7 +40,8 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 
 ## Workspace lifecycle (`projects.json` in the data dir)
 
-- Each workspace gets a random id the first time the server sees it; the id stays while the name stays, across restarts. Grants, job owners and session memory books use it.
+- Each workspace gets a random 8-character id the first time the server sees it; the id stays while the name stays, across restarts. Grants, job owners and session memory books use it.
+- Ids people read share one form (`util::new_id`): 8 characters from `a-z2-9` without `l`, `o`. Connectors, MCP sessions, memory books, workspaces and dynamically registered OAuth clients use it. Older ids found in `state.json`, `projects.json` or the memory folder are mapped to new ones by `util::upgrade_id` (a hash, so every process maps them the same way) and the files are rewritten. Clients registered before keep their `client_id`, because the client stores it. Secrets (codes, access and refresh tokens, the approval page id) stay long random tokens.
 - Removing a workspace drops its entry; adding one back under the same name, or renaming, gives a new id. Old tokens do not reach the new workspace (the connector approves again), old jobs stop, old notes are not shown. `workspace <name> remove` and `set --rename` also drop the entry from the file, so this holds when the server is down; the background tick makes it hold for hand edits made a few seconds apart.
 - The server compares each workspace's projects with what it saw last (at start and on every reload) and records `added`, `removed` and a moved base (relative paths start elsewhere), keeping the last 20 per workspace. This is what agents need to read old notes right:
   - `use_workspace` adds the changes since this caller's last session in the workspace (from session memory; with memory off, the last 14 days). A caller with no earlier session gets none.

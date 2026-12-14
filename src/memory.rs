@@ -84,6 +84,59 @@ pub fn book_id(key: &str) -> String {
     crate::util::short_id(&sha2::Sha256::digest(key.as_bytes()))
 }
 
+/// A book key with connector and workspace ids from before 8-character ids
+/// upgraded.
+fn upgrade_key(key: &str) -> String {
+    key.split(' ')
+        .map(|part| {
+            if let Some(f) = part.strip_prefix("connector:") {
+                format!("connector:{}", crate::util::upgrade_id(f))
+            } else if let Some(w) = part.strip_prefix("ws:") {
+                format!("ws:{}", crate::util::upgrade_grant(w))
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Move books saved under an older key or file name to where they are
+/// looked up now. A book already at the new place is kept.
+fn upgrade_books(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut moved = 0;
+    for e in rd.flatten().take(100_000) {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let Some(mut book) = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Book>(&t).ok())
+        else {
+            continue;
+        };
+        book.key = upgrade_key(&book.key);
+        let to = dir.join(format!("{}.json", book_id(&book.key)));
+        if to == p || to.exists() {
+            continue;
+        }
+        let Ok(data) = serde_json::to_vec(&book) else {
+            continue;
+        };
+        if crate::util::write_private_atomic(&to, &data).is_ok() {
+            let _ = std::fs::remove_file(&p);
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        tracing::info!("moved {moved} session memory books to 8-character ids");
+    }
+}
+
 pub fn hash_sid(sid: &str) -> String {
     book_id(&format!("mcp-session:{sid}"))
 }
@@ -179,6 +232,9 @@ impl MemoryStore {
             }
             None => None,
         };
+        if let Some(d) = &dir {
+            upgrade_books(d);
+        }
         Ok(Self {
             dir,
             mem: Mutex::new(HashMap::new()),
@@ -532,6 +588,33 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn old_books_move_to_new_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("memory");
+        std::fs::create_dir_all(&mem).unwrap();
+        let old = Book {
+            key: "connector:Old-Fam_1234567 ws:api@Ab-9_xYz".into(),
+            label: "x".into(),
+            next_id: 2,
+            sessions: vec![Session {
+                id: 1,
+                title: "kept".into(),
+                ..Default::default()
+            }],
+        };
+        let old_file = mem.join("0123456789abcdef.json");
+        std::fs::write(&old_file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let m = MemoryStore::new(Some(dir.path()), MemoryConfig::default()).unwrap();
+        let key = format!(
+            "connector:{} ws:api@{}",
+            crate::util::upgrade_id("Old-Fam_1234567"),
+            crate::util::upgrade_id("Ab-9_xYz")
+        );
+        assert!(!old_file.exists());
+        assert_eq!(m.book(&key).sessions[0].title, "kept");
     }
 
     #[test]
