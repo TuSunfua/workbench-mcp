@@ -22,8 +22,8 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 | `config.rs` | TOML config, validation, machine-sized limits, command layering |
 | `workspace.rs` | `Workspace` (canonical projects with kind, `CommandPolicy`, `PathGuard`, `describe`) and `Workspaces` (a swappable snapshot, reloaded when the config file changes or a project folder appears or goes away) |
 | `server.rs` | shared state (`App`), router, icons, guard middleware, security headers, graceful shutdown, `auth.toml` reload on change |
-| `mcp.rs` | MCP Streamable HTTP: every `POST /mcp` carries JSON-RPC and gets `application/json` (no SSE). Each request's token yields its grant (401 if none of its workspaces exist any more). `initialize` returns an `Mcp-Session-Id` bound to the OAuth client, which also holds the session's workspace; `DELETE /mcp` ends it. `serverInfo` carries a title and icon. Protocols `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` |
-| `oauth/` | authorization server (`mod.rs`), client and token store with hashed tokens (`store.rs`), owner password and TOTP (`secrets.rs`) |
+| `mcp.rs` | MCP Streamable HTTP: every `POST /mcp` carries JSON-RPC and gets `application/json` (no SSE). Each request's token yields its grant (401 if none of its workspaces exist any more). `initialize` returns an `Mcp-Session-Id` bound to the connector (token family), which also holds the session's workspace; `DELETE /mcp` ends it. `serverInfo` carries a title and icon. Protocols `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` |
+| `oauth/` | authorization server (`mod.rs`), client and token store with hashed tokens; a connector is a token family with an 8-character id (`store.rs`), owner password and TOTP (`secrets.rs`) |
 | `policy/path.rs` | `PathGuard`: confines paths to one workspace's projects, applies the deny list, `check_write`, `check_arg_path` |
 | `policy/command.rs` | command allowlist and argument matching |
 | `tools/` | tool schemas and dispatch (`mod.rs`), file tools (`fs.rs`), `search.rs`, `outline.rs`, `patch.rs` (`apply_patch`), `fs.rs` also has `file_info`, `fileop.rs`, `exec.rs` (commands), `context.rs` (`agent_context`), `session.rs` (`session_memory`) |
@@ -82,7 +82,7 @@ Line-based patterns per language: fast, no parser per language, good enough to n
 
 ## Session memory (`memory.rs`)
 
-- **Isolated:** the server picks the book from the OAuth token (per client, or per agent profile with `scope = "agent"`) and the session's workspace id, never the agent.
+- **Isolated:** the server picks the book from the OAuth token (per connector, or per agent profile with `scope = "agent"`) and the session's workspace id, never the agent.
 - **Stable paths:** paths are stored absolute and shown relative to today's base, so a project added or removed later does not make old notes point elsewhere; a path no longer in a project is shown absolute.
 - **Small:** a session is a title, a short summary, open items and file paths. No transcripts, no file contents. Recall is one line per session.
 - **Safe:** text is length-capped, control characters stripped and secrets redacted before storing; files are 0600 in a 0700 folder; old sessions are pruned.

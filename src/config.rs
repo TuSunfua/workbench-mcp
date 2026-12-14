@@ -416,8 +416,9 @@ impl Default for ContextConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryScope {
-    /// One book per OAuth client (each connector / app registration). Safest.
-    Client,
+    /// One book per connector (each approval), even for the same app. Safest.
+    #[serde(alias = "client")]
+    Connector,
     /// One book per agent profile (e.g. Claude Code and claude.ai share "claude").
     Agent,
 }
@@ -441,7 +442,7 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            scope: MemoryScope::Client,
+            scope: MemoryScope::Connector,
             max_sessions: 50,
             max_age_days: 90,
             recall_chars: 1800,

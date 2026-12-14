@@ -97,4 +97,4 @@ Defaults target a developer workstation: agents rarely need to page, retry or ge
 
 Trade-offs: bigger outputs mean fewer calls but more tokens per call (agents can pass `limit`). Queueing instead of refusing costs a short wait but no retry tokens.
 
-Disk: `audit.log` rotates at 10 MB (~20 MB max); `state.json` keeps 8 used refresh tokens per connection and 10 connections per client; session memory is written only on change.
+Disk: `audit.log` rotates at 10 MB (~20 MB max); `state.json` keeps 8 used refresh tokens per connector and 20 connectors per app; session memory is written only on change.

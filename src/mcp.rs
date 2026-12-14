@@ -39,11 +39,11 @@ fn session_header(headers: &HeaderMap) -> Result<Option<String>, Response> {
     }
 }
 
-/// One MCP session: its OAuth client, when it was last seen, and the
-/// workspace it picked.
+/// One MCP session: its connector (token family), when it was last seen,
+/// and the workspace it picked.
 #[derive(Default)]
 pub struct McpSession {
-    client_id: String,
+    family: String,
     seen: u64,
     workspace: Option<String>,
     /// The workspace's change number this session has been told about.
@@ -51,12 +51,12 @@ pub struct McpSession {
 }
 
 /// Bind or check a session id and return its picked workspace. `Err` when
-/// the id belongs to another client.
-fn touch_session(app: &App, sid: &str, client_id: &str) -> Result<Option<String>, ()> {
+/// the id belongs to another connector.
+fn touch_session(app: &App, sid: &str, family: &str) -> Result<Option<String>, ()> {
     let now = crate::util::now_secs();
     let mut m = crate::util::lock(&app.mcp_sessions);
     if let Some(s) = m.get_mut(sid) {
-        if s.client_id != client_id {
+        if s.family != family {
             return Err(());
         }
         s.seen = now;
@@ -70,11 +70,11 @@ fn touch_session(app: &App, sid: &str, client_id: &str) -> Result<Option<String>
             }
         }
     }
-    // Unknown ids (e.g. after a restart) are adopted by this client.
+    // Unknown ids (e.g. after a restart) are adopted by this connector.
     m.insert(
         sid.to_string(),
         McpSession {
-            client_id: client_id.to_string(),
+            family: family.to_string(),
             seen: now,
             workspace: None,
             rev: 0,
@@ -110,10 +110,10 @@ pub fn pick_workspace(c: &Caller, name: &str) -> Result<Arc<Workspace>, String> 
     };
     let mut m = crate::util::lock(&c.app.mcp_sessions);
     let s = m.entry(sid.clone()).or_default();
-    s.client_id.clone_from(&c.client_id);
+    s.family.clone_from(&c.family);
     s.workspace = Some(name.to_string());
     s.rev = w.rev;
-    tracing::info!("{} works in {name}", c.client_id);
+    tracing::info!("connector {} works in {name}", c.family);
     Ok(Arc::clone(w))
 }
 
@@ -150,7 +150,7 @@ pub async fn end_session(State(app): State<App>, headers: HeaderMap) -> Response
     };
     let mut m = crate::util::lock(&app.mcp_sessions);
     match m.get(&sid) {
-        Some(s) if s.client_id == rec.client_id => {
+        Some(s) if s.family == rec.family => {
             m.remove(&sid);
             StatusCode::NO_CONTENT.into_response()
         }
@@ -201,7 +201,7 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     };
     let mut picked = None;
     if let Some(s) = &sid {
-        match touch_session(&app, s, &rec.client_id) {
+        match touch_session(&app, s, &rec.family) {
             Ok(p) => picked = p,
             Err(()) => return (StatusCode::NOT_FOUND, "unknown session").into_response(),
         }
@@ -224,7 +224,7 @@ pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> 
     let mut new_sid = None;
     if starts {
         let s = crate::util::random_token(24);
-        let _ = touch_session(&app, &s, &rec.client_id);
+        let _ = touch_session(&app, &s, &rec.family);
         sid = Some(s.clone());
         new_sid = Some(s);
         picked = None;

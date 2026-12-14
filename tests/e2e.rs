@@ -2102,7 +2102,19 @@ async fn connector_workspaces_change_without_reconnecting() {
         serde_json::from_str(&std::fs::read_to_string(e.data.join("projects.json")).unwrap())
             .unwrap();
     let key = |n: &str| format!("{n}@{}", hist[n]["id"].as_str().unwrap());
-    let (cid, access, _) = connect_with(&e, 0, &[("ws_main", "on")]).await;
+    let (_, access, _) = connect_with(&e, 0, &[("ws_main", "on")]).await;
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(e.data.join("state.json")).unwrap()).unwrap();
+    let cid = state["refresh"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()["family"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(cid.len(), 8, "{cid}");
     let s1 = init(&e, &access).await;
     let (txt, _) = stool(
         &e,

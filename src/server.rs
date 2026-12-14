@@ -342,8 +342,8 @@ fn apply_connector_changes(app: &AppState) {
                 tracing::warn!("all connectors signed out");
             }
             (Some("revoke"), Some(id)) => {
-                if app.store.revoke_client(id) {
-                    app.audit.log("revoke", json!({"client_id": id}));
+                if app.store.revoke(id) {
+                    app.audit.log("revoke", json!({"connector": id}));
                     tracing::warn!("connector {id} signed out");
                 }
             }
@@ -351,7 +351,7 @@ fn apply_connector_changes(app: &AppState) {
                 let keys: Vec<String> = words.map(String::from).collect();
                 if !keys.is_empty() && app.store.set_workspaces(id, &keys) {
                     app.audit
-                        .log("grant", json!({"client_id": id, "workspaces": keys}));
+                        .log("grant", json!({"connector": id, "workspaces": keys}));
                     tracing::info!("connector {id} now has: {}", keys.join(", "));
                 }
             }

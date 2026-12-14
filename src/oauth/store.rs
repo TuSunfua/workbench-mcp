@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
 use crate::util::{lock, now_secs, random_token, sha256_b64};
 
@@ -24,6 +25,9 @@ struct RefreshRec {
     /// Workspaces the owner granted at approval; never empty for a usable token.
     #[serde(default)]
     workspaces: Vec<String>,
+    /// When the owner approved this connector (0 for tokens from before).
+    #[serde(default)]
+    since: u64,
     expires_at: u64,
     used: bool,
 }
@@ -82,10 +86,11 @@ pub struct Store {
     pub max_clients: usize,
 }
 
+/// One approval: a token family. Its id is the family id.
 pub struct Connector {
+    pub id: String,
     pub client: Client,
-    /// Live token families (approvals).
-    pub connections: usize,
+    pub since: u64,
     pub workspaces: Vec<String>,
 }
 
@@ -111,8 +116,23 @@ const PENDING_TTL: u64 = 600;
 const MAX_PENDING: usize = 1000;
 /// Used refresh tokens kept per family to detect reuse of a stolen one.
 const KEEP_USED_REFRESH: usize = 8;
-/// Connections (token families) kept per client; the oldest is revoked.
-const MAX_FAMILIES_PER_CLIENT: usize = 10;
+/// Connectors (token families) kept per client; the oldest is revoked.
+const MAX_FAMILIES_PER_CLIENT: usize = 20;
+/// Connector ids: 8 characters without look-alikes (0/o, 1/l).
+const ID_CHARS: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+const ID_LEN: usize = 8;
+
+fn connector_id(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .take(ID_LEN)
+        .map(|b| ID_CHARS[usize::from(*b) % ID_CHARS.len()] as char)
+        .collect()
+}
+
+fn is_connector_id(s: &str) -> bool {
+    s.len() == ID_LEN && s.bytes().all(|b| ID_CHARS.contains(&b))
+}
 
 impl Store {
     pub fn open(
@@ -121,14 +141,28 @@ impl Store {
         refresh_ttl: u64,
         max_clients: usize,
     ) -> anyhow::Result<Self> {
-        let p = match &path {
+        let mut p: Persisted = match &path {
             Some(p) if p.exists() => {
                 crate::util::check_private_file(p)?;
                 serde_json::from_str(&std::fs::read_to_string(p)?)?
             }
             _ => Persisted::default(),
         };
-        Ok(Self {
+        // Families from before connector ids get a short id derived from the
+        // old one, the same in every process.
+        let mut moved = false;
+        let families = p
+            .refresh
+            .values_mut()
+            .map(|r| &mut r.family)
+            .chain(p.access.values_mut().map(|a| &mut a.family));
+        for f in families {
+            if !is_connector_id(f) {
+                *f = connector_id(&sha2::Sha256::digest(f.as_bytes()));
+                moved = true;
+            }
+        }
+        let store = Self {
             inner: Mutex::new(Inner {
                 p,
                 ..Default::default()
@@ -137,7 +171,11 @@ impl Store {
             access_ttl,
             refresh_ttl,
             max_clients,
-        })
+        };
+        if moved {
+            store.save(&mut lock(&store.inner));
+        }
+        Ok(store)
     }
 
     fn save(&self, inner: &mut Inner) {
@@ -305,6 +343,7 @@ impl Store {
         family: &str,
         scope: &str,
         workspaces: &[String],
+        since: u64,
     ) -> TokenResponse {
         let now = now_secs();
         let access = random_token(32);
@@ -326,6 +365,7 @@ impl Store {
                 family: family.into(),
                 scope: scope.into(),
                 workspaces: workspaces.to_vec(),
+                since,
                 expires_at: now + self.refresh_ttl,
                 used: false,
             },
@@ -391,8 +431,21 @@ impl Store {
                 g.p.access.retain(|_, a| a.family != *f);
             }
         }
-        let family = random_token(12);
-        let resp = self.mint(&mut g, client_id, &family, &rec.scope, &rec.workspaces);
+        let family = loop {
+            let id = connector_id(&crate::util::random_bytes(ID_LEN));
+            if !g.p.refresh.values().any(|r| r.family == id) {
+                break id;
+            }
+        };
+        tracing::info!("new connector {family} for {client_id}");
+        let resp = self.mint(
+            &mut g,
+            client_id,
+            &family,
+            &rec.scope,
+            &rec.workspaces,
+            now_secs(),
+        );
         self.save(&mut g);
         Ok(resp)
     }
@@ -452,7 +505,14 @@ impl Store {
                 g.p.refresh.remove(k);
             }
         }
-        let resp = self.mint(&mut g, client_id, &rec.family, &rec.scope, &rec.workspaces);
+        let resp = self.mint(
+            &mut g,
+            client_id,
+            &rec.family,
+            &rec.scope,
+            &rec.workspaces,
+            rec.since,
+        );
         self.save(&mut g);
         Ok(resp)
     }
@@ -490,63 +550,55 @@ impl Store {
             })
     }
 
-    /// Change the workspaces every connection of a connector grants, at
-    /// once and without a new approval. False for an unknown connector.
-    pub fn set_workspaces(&self, client_id: &str, workspaces: &[String]) -> bool {
+    /// Change the workspaces a connector grants, at once and without a new
+    /// approval. False for an unknown connector.
+    pub fn set_workspaces(&self, family: &str, workspaces: &[String]) -> bool {
         let mut g = lock(&self.inner);
-        if !g.p.clients.contains_key(client_id) {
+        if !g.p.refresh.values().any(|r| r.family == family) {
             return false;
         }
-        for r in
-            g.p.refresh
-                .values_mut()
-                .filter(|r| r.client_id == client_id)
-        {
+        for r in g.p.refresh.values_mut().filter(|r| r.family == family) {
             r.workspaces = workspaces.to_vec();
         }
-        for a in g.p.access.values_mut().filter(|a| a.client_id == client_id) {
+        for a in g.p.access.values_mut().filter(|a| a.family == family) {
             a.workspaces = workspaces.to_vec();
         }
         self.save(&mut g);
         true
     }
 
-    /// Sign out one connector: drop the client and all its tokens.
-    pub fn revoke_client(&self, client_id: &str) -> bool {
+    /// Sign out one connector: drop all its tokens.
+    pub fn revoke(&self, family: &str) -> bool {
         let mut g = lock(&self.inner);
-        let known = g.p.clients.remove(client_id).is_some();
-        g.p.refresh.retain(|_, r| r.client_id != client_id);
-        g.p.access.retain(|_, a| a.client_id != client_id);
-        g.codes.retain(|_, c| c.client_id != client_id);
+        let known = g.p.refresh.values().any(|r| r.family == family);
+        g.p.refresh.retain(|_, r| r.family != family);
+        g.p.access.retain(|_, a| a.family != family);
         self.save(&mut g);
         known
     }
 
-    /// Every client with the workspaces its live connections were granted.
+    /// Every connector that can still refresh, oldest first.
     pub fn connectors(&self) -> Vec<Connector> {
         let g = lock(&self.inner);
         let now = now_secs();
-        let mut out: Vec<Connector> =
-            g.p.clients
-                .values()
-                .map(|c| {
-                    let live: Vec<&RefreshRec> =
-                        g.p.refresh
-                            .values()
-                            .filter(|r| r.client_id == c.client_id && !r.used && r.expires_at > now)
-                            .collect();
-                    let mut workspaces: Vec<String> =
-                        live.iter().flat_map(|r| r.workspaces.clone()).collect();
-                    workspaces.sort();
-                    workspaces.dedup();
-                    Connector {
-                        client: c.clone(),
-                        connections: live.len(),
-                        workspaces,
-                    }
-                })
-                .collect();
-        out.sort_by_key(|c| c.client.created_at);
+        let mut out: Vec<Connector> = vec![];
+        for r in g.p.refresh.values() {
+            if r.used || r.expires_at <= now || out.iter().any(|c| c.id == r.family) {
+                continue;
+            }
+            let Some(client) = g.p.clients.get(&r.client_id) else {
+                continue;
+            };
+            let mut workspaces = r.workspaces.clone();
+            workspaces.sort();
+            out.push(Connector {
+                id: r.family.clone(),
+                client: client.clone(),
+                since: r.since,
+                workspaces,
+            });
+        }
+        out.sort_by(|a, b| (a.since, &a.id).cmp(&(b.since, &b.id)));
         out
     }
 
@@ -649,7 +701,7 @@ mod tests {
         let s = Store::open(None, 3600, 3600, 5).unwrap();
         let (cid, ta) = flow(&s);
         let fam = s.validate_access(&ta.access_token).unwrap().family;
-        assert!(s.set_workspaces(&cid, &["x@1".into(), "y@2".into()]));
+        assert!(s.set_workspaces(&fam, &["x@1".into(), "y@2".into()]));
         assert_eq!(
             s.validate_access(&ta.access_token).unwrap().workspaces,
             vec!["x@1".to_string(), "y@2".to_string()]
@@ -664,6 +716,71 @@ mod tests {
             2
         );
         assert!(!s.set_workspaces("nope", &["x@1".into()]));
+    }
+
+    #[test]
+    fn one_app_can_have_several_connectors() {
+        let s = Store::open(None, 3600, 3600, 5).unwrap();
+        let c = s
+            .register(
+                Some("Claude Code".into()),
+                vec!["http://localhost/cb".into()],
+            )
+            .unwrap();
+        let approve = || {
+            let verifier = "v".repeat(50);
+            let p = Pending {
+                client_id: c.client_id.clone(),
+                redirect_uri: c.redirect_uris[0].clone(),
+                state: None,
+                code_challenge: sha256_b64(&verifier),
+                scope: "mcp".into(),
+                created: now_secs(),
+                workspaces: vec!["w@1".into()],
+            };
+            let code = s.issue_code(&p);
+            let t = s
+                .exchange_code(&code, &c.client_id, &c.redirect_uris[0], &verifier)
+                .unwrap();
+            (s.validate_access(&t.access_token).unwrap().family, t)
+        };
+        let (a, ta) = approve();
+        let (b, tb) = approve();
+        assert_ne!(a, b);
+        for id in [&a, &b] {
+            assert_eq!(id.len(), ID_LEN);
+            assert!(id.bytes().all(|x| ID_CHARS.contains(&x)));
+        }
+        let list = s.connectors();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|x| x.since > 0));
+        assert!(s.set_workspaces(&a, &["x@2".into()]));
+        assert_eq!(s.family_grant(&a).unwrap(), ["x@2"]);
+        assert_eq!(s.family_grant(&b).unwrap(), ["w@1"]);
+        assert!(s.revoke(&a));
+        assert!(s.validate_access(&ta.access_token).is_none());
+        assert!(s.validate_access(&tb.access_token).is_some());
+        assert!(!s.set_workspaces(&a, &["x@2".into()]));
+    }
+
+    #[test]
+    fn old_families_get_stable_short_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let s = Store::open(Some(path.clone()), 3600, 3600, 5).unwrap();
+        let (_, t) = flow(&s);
+        for r in lock(&s.inner).p.refresh.values_mut() {
+            r.family = "Old-family_id12".into();
+        }
+        for a in lock(&s.inner).p.access.values_mut() {
+            a.family = "Old-family_id12".into();
+        }
+        s.save(&mut lock(&s.inner));
+        let a = Store::open(Some(path.clone()), 3600, 3600, 5).unwrap();
+        let id = a.validate_access(&t.access_token).unwrap().family;
+        assert!(is_connector_id(&id), "{id}");
+        let b = Store::open(Some(path), 3600, 3600, 5).unwrap();
+        assert_eq!(b.connectors()[0].id, id);
     }
 
     #[test]
@@ -691,7 +808,7 @@ mod tests {
         assert_eq!(s.connectors().len(), 2);
         let fam = s.validate_access(&t2.access_token).unwrap().family;
         assert!(s.family_alive(&fam));
-        assert!(s.revoke_client(&a));
+        assert!(s.revoke(&fam));
         assert!(!s.family_alive(&fam));
         assert!(s.validate_access(&t2.access_token).is_none());
         assert!(s.validate_access(&tb.access_token).is_some());

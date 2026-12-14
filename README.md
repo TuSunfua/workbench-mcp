@@ -56,7 +56,7 @@ Every workspace starts with the standard git rules; add or remove programs per w
 | `workbench-mcp workspace <name> project …` | `add <path>`, `set <path> --description`, `remove <path>` |
 | `workbench-mcp command …` | `add` / `remove` an allowed program, in one workspace (`-w`) or all |
 | `workbench-mcp passwd` | new password and TOTP secret |
-| `workbench-mcp connectors …` | `list`, `revoke-all`; then `connectors <id>` shows one, `… revoke` signs it out |
+| `workbench-mcp connectors …` | `list`, `revoke-all`; then `connectors <id>` (8 characters) shows one, `… revoke` signs it out. Each approval is its own connector, so one app can be connected several times |
 | `workbench-mcp connectors <id> workspace …` | `add <name>…`, `remove <name>…`, `set <name>…`: what it may use, at once, no new login |
 | `workbench-mcp lock` / `unlock` | kill switch: refuse every request and stop running commands |
 | `workbench-mcp memory list` | agents' session notes; also `memory show <id>`, `memory clear <id>` or `--all` |

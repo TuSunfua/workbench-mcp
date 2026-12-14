@@ -27,14 +27,17 @@ pub struct SessionArgs {
 pub fn book_key(c: &ToolCtx) -> (String, String) {
     let (app, client_id) = (&c.app, c.client_id.as_str());
     let (key, label) = match app.cfg.memory.scope {
-        MemoryScope::Client => {
-            let label = app
+        MemoryScope::Connector => {
+            let name = app
                 .store
                 .client(client_id)
                 .and_then(|c| c.client_name)
                 .or_else(|| crate::util::lock(&app.client_info).get(client_id).cloned())
                 .unwrap_or_else(|| "unnamed client".into());
-            (format!("client:{client_id}"), label)
+            (
+                format!("connector:{}", c.family),
+                format!("{name} {}", c.family),
+            )
         }
         MemoryScope::Agent => {
             let hints = super::context::client_hints(app, client_id);

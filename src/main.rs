@@ -222,14 +222,15 @@ enum ConnectorsCmd {
 }
 
 const CONNECTORS_HELP: &str = "\
-One connector, by id (or a unique start of it):
+One connector, by its 8-character id from `connectors list`:
   workbench-mcp connectors <id>                              show it
   workbench-mcp connectors <id> workspace add <name>...
   workbench-mcp connectors <id> workspace remove <name>...
   workbench-mcp connectors <id> workspace set <name>...
   workbench-mcp connectors <id> revoke
 Workspace changes apply at once, also to a running server, without a new
-login. `revoke` signs it out; it must connect again.";
+login. `revoke` signs it out; it must connect again. Each approval is its
+own connector, so the same app can be connected more than once.";
 
 /// `connectors <id> ...`, parsed after the id.
 #[derive(Parser)]
@@ -385,8 +386,8 @@ fn connectors_cmd(config_path: &Path, cmd: ConnectorsCmd) -> Result<()> {
             }
             for c in list {
                 println!(
-                    "{}  {:<24}  {}",
-                    c.client.client_id,
+                    "{}  {:<16}  {}",
+                    ui::bold(&c.id),
                     c.client.client_name.as_deref().unwrap_or("(unnamed)"),
                     grant_text(&c.workspaces)
                 );
@@ -407,41 +408,31 @@ fn connectors_cmd(config_path: &Path, cmd: ConnectorsCmd) -> Result<()> {
             )
             .unwrap_or_else(|e| e.exit());
             let list = store.connectors();
-            let found: Vec<_> = list
-                .iter()
-                .filter(|c| c.client.client_id.starts_with(&given) && given.len() >= 4)
-                .collect();
-            let c = match found.as_slice() {
-                [c] => *c,
-                [] => bail!("no connector '{given}'; see `workbench-mcp connectors list`"),
-                _ => bail!(
-                    "'{given}' fits {} connectors; give more of the id",
-                    found.len()
-                ),
+            let Some(c) = list.iter().find(|c| c.id == given) else {
+                bail!("no connector '{given}'; see `workbench-mcp connectors list`");
             };
-            let id = c.client.client_id.clone();
+            let id = c.id.clone();
             let name = c.client.client_name.as_deref().unwrap_or("(unnamed)");
             match parsed.cmd.unwrap_or(ConnectorCmd::Show) {
                 ConnectorCmd::Show => {
                     println!("{}  {}", ui::bold(&id), name);
-                    println!(
-                        "  added {} UTC, {} live connection(s)",
-                        workbench_mcp::memory::fmt_time(c.client.created_at),
-                        c.connections
-                    );
+                    if c.since > 0 {
+                        println!(
+                            "  approved {} UTC",
+                            workbench_mcp::memory::fmt_time(c.since)
+                        );
+                    }
                     println!("  workspaces: {}", grant_text(&c.workspaces));
+                    println!("  app: {}", c.client.client_id);
                     Ok(())
                 }
                 ConnectorCmd::Revoke => {
                     server::queue_connector_change(dd, &format!("revoke {id}"))?;
-                    store.revoke_client(&id);
+                    store.revoke(&id);
                     ui::ok(&format!("signed out {id}; it must connect again"));
                     Ok(())
                 }
                 ConnectorCmd::Workspace { cmd } => {
-                    if c.connections == 0 {
-                        bail!("{id} has no live connection; it picks workspaces when it connects again");
-                    }
                     let key_of = |n: &String| -> Result<String> {
                         all.iter()
                             .find(|w| &w.name == n)
@@ -473,7 +464,9 @@ fn connectors_cmd(config_path: &Path, cmd: ConnectorsCmd) -> Result<()> {
                         }
                     }
                     if keys.is_empty() {
-                        bail!("that leaves no workspace; use `workbench-mcp connectors {given} revoke`");
+                        bail!(
+                            "that leaves no workspace; use `workbench-mcp connectors {id} revoke`"
+                        );
                     }
                     keys.sort();
                     server::queue_connector_change(dd, &format!("grant {id} {}", keys.join(" ")))?;

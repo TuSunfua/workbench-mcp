@@ -16,7 +16,7 @@ Who may receive an authorization code:
 
 You still approve every connection. A client's name is self-asserted, and any program on the agent's computer can listen on a `localhost` port, so the page warns you: only approve a connection you just started.
 
-To change what a connector may see: `workbench-mcp connectors <id> workspace add|remove|set <name>…`. It applies at once, without a new login.
+Each approval is its own connector with an 8-character id (`workbench-mcp connectors list`). The same app can be connected several times, e.g. a second Claude Code for a teammate, each with its own workspaces, sessions and notes. To change what a connector may see: `workbench-mcp connectors <id> workspace add|remove|set <name>…`. It applies at once, without a new login.
 
 ## One workspace per session
 
@@ -129,7 +129,7 @@ Never returned: only `.md`, `.mdc` and `.cursorrules`-style files matching the p
 
 ## Session memory (`session_memory`)
 
-On `initialize` the server hands out an `Mcp-Session-Id` bound to the OAuth client, and groups the session's tool calls:
+On `initialize` the server hands out an `Mcp-Session-Id` bound to the connector, and groups the session's tool calls:
 
 - **Recorded by the server:** files changed through `edit_file`, `write_file`, `apply_patch` and `file_op` (paths and counts only), commands like `cargo test` (program and subcommand, no arguments), the number of calls. A read-only session records nothing.
 - **Written by the agent:** at the end, `session_memory(action="save", title, summary, open, files)`: title ≤120 characters, summary ≤2000 (goal, changes, decisions), open items, main files.
@@ -138,7 +138,7 @@ On `initialize` the server hands out an `Mcp-Session-Id` bound to the OAuth clie
 It saves tokens because it keeps no transcripts or file contents, only the agent's own summary, and recall is a compact list.
 
 Safety:
-- **Isolated:** the server picks the book from the OAuth token and the session's workspace; an agent cannot choose another connector's book, and notes from one workspace never show in another. A session id sent with another client's token gets `404`. `scope = "client"` (default) gives each connector its own book; `scope = "agent"` lets apps with the same profile (e.g. Claude Code and claude.ai) share one.
+- **Isolated:** the server picks the book from the OAuth token and the session's workspace; an agent cannot choose another connector's book, and notes from one workspace never show in another. A session id sent with another connector's token gets `404`. `scope = "connector"` (default) gives each connector its own book; `scope = "agent"` lets apps with the same profile (e.g. Claude Code and claude.ai) share one.
 - **No secrets:** length caps, control characters stripped, secret-looking strings redacted; file contents and command arguments are never stored.
 - **Private storage:** `data_dir/memory/<hash>.json`, mode 0600 in a 0700 folder, named by hash, inside the data dir that file tools cannot reach.
 - **Bounded:** at most 50 sessions per book; sessions untouched for 90 days are removed (`[memory]`).
