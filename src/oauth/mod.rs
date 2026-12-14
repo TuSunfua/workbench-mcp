@@ -185,7 +185,7 @@ pub async fn register(State(app): State<App>, body: Bytes) -> Response {
         .get("client_name")
         .and_then(|n| n.as_str())
         .map(|n| n.chars().take(100).collect::<String>());
-    match app.store.register(name.clone(), uris.clone()) {
+    match app.store.register(name.clone(), uris) {
         Ok(c) => {
             app.audit.log(
                 "register",

@@ -119,7 +119,6 @@ const KEEP_USED_REFRESH: usize = 8;
 /// Connectors (token families) kept per client; the oldest is revoked.
 const MAX_FAMILIES_PER_CLIENT: usize = 20;
 
-
 impl Store {
     pub fn open(
         path: Option<PathBuf>,
@@ -456,7 +455,7 @@ impl Store {
             ));
         }
         if rec.used {
-            let fam = rec.family.clone();
+            let fam = rec.family;
             g.p.refresh.retain(|_, r| r.family != fam);
             g.p.access.retain(|_, a| a.family != fam);
             self.save(&mut g);
@@ -510,11 +509,6 @@ impl Store {
             return None;
         }
         Some(rec.clone())
-    }
-
-    /// Does any token of this family still work?
-    pub fn family_alive(&self, family: &str) -> bool {
-        self.family_grant(family).is_some()
     }
 
     /// The workspaces a family's working tokens grant; None when none works.
@@ -790,9 +784,9 @@ mod tests {
         );
         assert_eq!(s.connectors().len(), 2);
         let fam = s.validate_access(&t2.access_token).unwrap().family;
-        assert!(s.family_alive(&fam));
+        assert!(s.family_grant(&fam).is_some());
         assert!(s.revoke(&fam));
-        assert!(!s.family_alive(&fam));
+        assert!(s.family_grant(&fam).is_none());
         assert!(s.validate_access(&t2.access_token).is_none());
         assert!(s.validate_access(&tb.access_token).is_some());
         assert_eq!(s.connectors()[0].client.client_id, b);

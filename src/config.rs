@@ -171,9 +171,8 @@ impl Limits {
     /// One line for `server_info`, so agents size their calls right.
     pub fn summary(&self) -> String {
         format!(
-            "limits: output {} chars/call; read_file {} lines default (max {}); \
-             {} commands at once; timeout {}s (max {}s); after {}s a command continues \
-             in the background (read_output)\n",
+            "limits: output {} chars; read_file {} lines (max {}); {} commands at once, \
+             timeout {}s (max {}s), backgrounded after {}s (read_output)\n",
             self.max_output_chars,
             self.default_read_lines,
             self.max_read_lines,

@@ -259,7 +259,7 @@ impl<'a> Ctx<'a> {
     fn project_entries(&self, r: Resolved, out: &mut Vec<Entry>) -> Result<(), ToolError> {
         let root = self.app.ws.guard.roots()[r.root].clone();
         let target = if r.abs.is_dir() {
-            r.abs.clone()
+            r.abs
         } else {
             r.abs
                 .parent()
@@ -415,7 +415,7 @@ fn summary(text: &str) -> String {
             .map(|l| l.trim_start_matches('#').trim().to_string())
             .unwrap_or_default()
     });
-    crate::util::clip_line(&d, 160).clone()
+    crate::util::clip_line(&d, 160)
 }
 
 /// `@path/to/file.md` imports in CLAUDE.md (Claude Code syntax).
@@ -501,69 +501,87 @@ pub fn agent_context(app: &ToolCtx, a: ContextArgs, client_id: &str) -> ToolResu
     }
 
     let budget = app.cfg.limits.max_output_chars.saturating_sub(2500);
-    let mut body = String::new();
+    let mut used = 0;
+    let mut parts: Vec<(String, String, Vec<PathBuf>)> = vec![];
+    let mut inlined: Vec<PathBuf> = vec![];
     let mut index: Vec<(Kind, String, String)> = vec![];
-    let mut extra_imports = vec![];
-    for e in &entries {
-        let text = read_md(&ctx, e);
-        match text {
-            Some(t) if e.kind.inline() && body.len() + t.len() < budget => {
-                let _ = writeln!(body, "=== {} ===\n{}", e.label, t.trim_end());
-                extra_imports.extend(imports(&t, &e.abs));
+    let mut extra_imports: Vec<PathBuf> = vec![];
+    let mut next = 0;
+    let mut seen: Vec<PathBuf> = entries.iter().map(|e| e.abs.clone()).collect();
+    let mut queue: Vec<Entry> = entries;
+    queue.reverse();
+    loop {
+        let e = if let Some(e) = queue.pop() {
+            e
+        } else {
+            if next >= extra_imports.len() || next >= 32 {
+                break;
             }
-            Some(t) => {
-                let note = if e.kind.inline() {
-                    format!("{} (not inlined: output budget)", summary(&t))
-                } else {
-                    summary(&t)
-                };
-                index.push((e.kind, e.label.clone(), note));
+            let p = extra_imports[next].clone();
+            next += 1;
+            let Some((label, abs, size)) = ctx.allowed(&p) else {
+                continue;
+            };
+            if seen.contains(&abs) {
+                continue;
             }
-            None => index.push((
-                e.kind,
-                e.label.clone(),
-                format!("too large or binary ({})", human_size(e.size)),
-            )),
+            seen.push(abs.clone());
+            Entry {
+                label,
+                abs,
+                kind: Kind::Import,
+                size,
+            }
+        };
+        let Some(t) = read_md(&ctx, &e) else {
+            let note = if e.kind == Kind::Import {
+                "imported, not inlined".into()
+            } else {
+                format!("too large or binary ({})", human_size(e.size))
+            };
+            index.push((e.kind, e.label, note));
+            continue;
+        };
+        let wanted = e.kind.inline() || e.kind == Kind::Import;
+        if wanted && used + t.len() < budget {
+            used += t.len();
+            let imps = imports(&t, &e.abs);
+            extra_imports.extend(imps.iter().cloned());
+            let pointer = t
+                .lines()
+                .all(|l| l.trim().is_empty() || l.trim().starts_with('@'));
+            inlined.push(e.abs.clone());
+            parts.push((
+                e.label,
+                t.trim_end().to_string(),
+                if pointer { imps } else { vec![] },
+            ));
+        } else {
+            let note = match e.kind {
+                Kind::Import => "imported, not inlined".into(),
+                k if k.inline() => format!("{} (not inlined: output budget)", summary(&t)),
+                _ => summary(&t),
+            };
+            index.push((e.kind, e.label, note));
         }
     }
-    let mut seen: Vec<PathBuf> = entries.iter().map(|e| e.abs.clone()).collect();
-    let mut i = 0;
-    while i < extra_imports.len() && i < 32 {
-        let p = extra_imports[i].clone();
-        i += 1;
-        let Some((label, abs, size)) = ctx.allowed(&p) else {
-            continue;
-        };
-        if seen.contains(&abs) {
+    let mut body = String::new();
+    for (label, text, pointer) in &parts {
+        if !pointer.is_empty() && pointer.iter().all(|p| inlined.contains(p)) {
             continue;
         }
-        seen.push(abs.clone());
-        let e = Entry {
-            label,
-            abs,
-            kind: Kind::Import,
-            size,
-        };
-        match read_md(&ctx, &e) {
-            Some(t) if body.len() + t.len() < budget => {
-                let _ = writeln!(body, "=== {} ===\n{}", e.label, t.trim_end());
-                extra_imports.extend(imports(&t, &e.abs));
-            }
-            _ => index.push((Kind::Import, e.label, "imported, not inlined".into())),
-        }
+        let _ = writeln!(body, "=== {label} ===\n{text}");
     }
     index.sort();
 
-    let mut out = format!("Profile '{name}' ({how}");
-    if how == "detected" {
-        let others: Vec<String> = cc.names().into_iter().filter(|n| n != &name).collect();
-        if !others.is_empty() {
-            let _ = write!(out, "; others: {}", others.join(", "));
-        }
-    }
-    out.push_str("). Owner's standing instructions, secrets redacted:\n");
+    let mut out = format!("Owner's instructions ({how} profile {name}; secrets redacted):\n");
     if body.is_empty() && index.is_empty() {
-        out.push_str("No instruction files found for this profile.\n");
+        let others: Vec<String> = cc.names().into_iter().filter(|n| n != &name).collect();
+        let _ = writeln!(
+            out,
+            "None found. Other profiles: {} (agent=\"<name>\").",
+            others.join(", ")
+        );
         return Ok(out);
     }
     out.push('\n');

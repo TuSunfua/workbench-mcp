@@ -40,20 +40,12 @@ impl Secrets {
         let file: AuthFile = toml::from_str(&text)?;
         PasswordHash::new(&file.password_hash)
             .map_err(|e| anyhow::anyhow!("bad password_hash in {}: {e}", path.display()))?;
-        let totp_key = match &file.totp_secret {
-            Some(s) => Some(base32_decode(s).context("totp_secret is not valid base32")?),
-            None => None,
-        };
-        Ok(Self {
-            file,
-            totp_key,
-            last_totp_step: Mutex::new(0),
-        })
+        Self::from_parts(file)
     }
 
     pub fn from_parts(file: AuthFile) -> Result<Self> {
         let totp_key = match &file.totp_secret {
-            Some(s) => Some(base32_decode(s).context("bad base32")?),
+            Some(s) => Some(base32_decode(s).context("totp_secret is not valid base32")?),
             None => None,
         };
         Ok(Self {

@@ -329,7 +329,12 @@ impl Workspaces {
 
     pub fn all(&self) -> Snapshot {
         self.reload_if_changed();
-        Arc::clone(&self.snap.read().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(
+            &self
+                .snap
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<Workspace>> {
@@ -377,7 +382,10 @@ impl Workspaces {
                         "only workspaces, commands and deny reload; restart to apply the other changes"
                     );
                 }
-                *self.snap.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(all);
+                *self
+                    .snap
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(all);
             }
             Err(e) => tracing::warn!("config not reloaded, keeping the running one: {e:#}"),
         }

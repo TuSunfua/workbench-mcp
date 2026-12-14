@@ -382,6 +382,27 @@ struct UseArgs {
     name: String,
 }
 
+/// Arguments the schema does not name are refused rather than ignored, so a
+/// misspelt `limit` never turns into a full-file read.
+fn unknown_arg(def: &Def, args: &Value) -> Option<String> {
+    let schema = (def.schema)();
+    let props = schema["properties"].as_object()?;
+    let Some(obj) = args.as_object() else {
+        return Some("arguments must be an object".into());
+    };
+    let bad = obj.keys().find(|k| !props.contains_key(*k))?;
+    let known: Vec<&str> = props.keys().map(String::as_str).collect();
+    Some(format!(
+        "unknown argument '{bad}'; {} takes: {}",
+        def.name,
+        if known.is_empty() {
+            "nothing".into()
+        } else {
+            known.join(", ")
+        }
+    ))
+}
+
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, ToolError> {
     serde_json::from_value(args).map_err(|e| ToolError::msg(format!("invalid arguments: {e}")))
 }
@@ -450,7 +471,7 @@ fn server_info(c: &Caller) -> String {
     };
     let mut s = w.describe(true);
     s.push_str(&c.app.cfg.limits.summary());
-    s.push_str("secrets (.env, keys, .git internals…) are hidden from file tools.\n");
+    s.push_str("secrets (.env, keys, .git internals…) are hidden.\n");
     s
 }
 
@@ -471,6 +492,9 @@ pub async fn call(caller: &Caller, name: &str, args: Value) -> (String, bool) {
             format!("error: tool '{name}' is not available: {why}"),
             true,
         );
+    }
+    if let Some(e) = unknown_arg(def, &args) {
+        return (format!("error: {e}"), true);
     }
     match name {
         "server_info" => return (server_info(caller), false),

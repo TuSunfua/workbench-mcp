@@ -34,7 +34,7 @@
 ## Threat model
 
 Defended against:
-- One connector reaching another's workspaces: paths, commands, jobs and session memory are all scoped by the token's grant or family. A session's workspace is stored server-side against its `Mcp-Session-Id`, which is bound to the connector (one approval), so two connectors of the same app stay apart; an agent cannot switch it.
+- One connector reaching another's workspaces: paths, commands, jobs and session memory are all scoped by the token's grant or family. A session's workspace is stored server-side against its `Mcp-Session-Id`, which is bound to the connector (one approval), so two connectors of the same app stay apart; an agent cannot switch it. Session ids are short (8 characters) because they are not credentials: every request also needs the connector's bearer token, and an id held by another connector is refused.
 - Access outliving the owner's change: grants name a workspace by a random id, so a workspace removed and added back, or renamed, is not reachable with an old token. Signing out a connector, removing its workspace or project, or narrowing a command rule stops its running commands within a second.
 - A stranger who knows the URL: without a token they only see public metadata; a token needs the approval page with your password and TOTP.
 - A leaked `state.json` or `audit.log`: hashes only, nothing usable.

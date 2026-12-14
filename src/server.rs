@@ -331,8 +331,16 @@ pub fn queue_connector_change(data_dir: &Path, line: &str) -> anyhow::Result<()>
 }
 
 fn apply_connector_changes(app: &AppState) {
-    let text = std::fs::read_to_string(&app.control_file).unwrap_or_default();
-    let _ = std::fs::remove_file(&app.control_file);
+    use std::io::Read;
+    let taken = app.control_file.with_extension("applying");
+    if std::fs::rename(&app.control_file, &taken).is_err() {
+        return;
+    }
+    let mut text = String::new();
+    if let Ok(f) = std::fs::File::open(&taken) {
+        let _ = f.take(128 * 1024).read_to_string(&mut text);
+    }
+    let _ = std::fs::remove_file(&taken);
     for line in text.lines().take(1000) {
         let mut words = line.split_whitespace();
         match (words.next(), words.next()) {
@@ -348,7 +356,7 @@ fn apply_connector_changes(app: &AppState) {
                 }
             }
             (Some("grant"), Some(id)) => {
-                let keys: Vec<String> = words.map(String::from).collect();
+                let keys: Vec<String> = words.take(256).map(String::from).collect();
                 if !keys.is_empty() && app.store.set_workspaces(id, &keys) {
                     app.audit
                         .log("grant", json!({"connector": id, "workspaces": keys}));

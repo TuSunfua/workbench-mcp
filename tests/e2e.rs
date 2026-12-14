@@ -939,7 +939,10 @@ async fn agent_context_profiles() {
     let (_, access, _) = connect(&e, 0).await;
     let (t, err) = tool(&e.app, &access, "agent_context", json!({"path":"sub"})).await;
     assert!(!err, "{t}");
-    assert!(t.contains("Profile 'claude' (detected"), "{t}");
+    assert!(
+        t.starts_with("Owner's instructions (detected profile claude"),
+        "{t}"
+    );
     for want in [
         "Always use tabs",
         "[redacted]",
@@ -980,6 +983,34 @@ async fn agent_context_profiles() {
     );
     let (_, err) = tool(&e.app, &access, "agent_context", json!({"agent":"nope"})).await;
     assert!(err);
+
+    w(&ws.join("sub/CLAUDE.md"), "@NOTES.md\n");
+    w(&ws.join("sub/NOTES.md"), "SUBNOTES\n");
+    let (t, err) = tool(&e.app, &access, "agent_context", json!({"path":"sub"})).await;
+    assert!(!err && t.contains("=== sub/NOTES.md ===\nSUBNOTES"), "{t}");
+    assert!(
+        !t.contains("=== sub/CLAUDE.md"),
+        "a file that only imports is not shown: {t}"
+    );
+}
+
+#[tokio::test]
+async fn unknown_arguments_are_refused() {
+    let e = setup();
+    let (_, access, _) = connect(&e, 0).await;
+    let (t, err) = tool(
+        &e.app,
+        &access,
+        "read_file",
+        json!({"path":"src/lib.rs","start":1,"end":2}),
+    )
+    .await;
+    assert!(
+        err && t.contains("unknown argument 'end'") && t.contains("limit"),
+        "{t}"
+    );
+    let (t, err) = tool(&e.app, &access, "server_info", json!({"x":1})).await;
+    assert!(err && t.contains("takes: nothing"), "{t}");
 }
 
 #[tokio::test]
@@ -2150,4 +2181,57 @@ async fn connector_workspaces_change_without_reconnecting() {
     let s3 = init(&e, &access).await;
     let (txt, _) = stool(&e, &access, &s3, "read_output", json!({"id": job})).await;
     assert!(txt.contains("no longer has this workspace"), "{txt}");
+}
+
+/// Bytes an agent reads for a typical session on this repo:
+/// `cargo test --test e2e token_report -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore]
+async fn token_report() {
+    let repo = env!("CARGO_MANIFEST_DIR");
+    let e = setup_full(
+        &format!(
+            "[[workspace]]\nname = \"repo\"\nmode = \"read_write\"\nprojects = [\"{repo}\"]\n"
+        ),
+        "",
+    );
+    let (_, access, _) = connect(&e, 0).await;
+    let init = rpc(&e.app, &access, "initialize", json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"1"}})).await;
+    let list = rpc(&e.app, &access, "tools/list", json!({})).await;
+    let mut total = 0;
+    let mut row = |what: &str, n: usize| {
+        total += n;
+        eprintln!("{what:<34}{n:>7}");
+    };
+    row("initialize", init["result"].to_string().len());
+    row("tools/list", list["result"].to_string().len());
+    let sid = init_bare(&e, &access).await.0;
+    for (name, args) in [
+        ("use_workspace", json!({"name":"repo"})),
+        ("agent_context", json!({})),
+        ("session_memory", json!({"action":"recall"})),
+        ("server_info", json!({})),
+        ("list_dir", json!({"depth":2})),
+        ("outline", json!({"path":"src/oauth"})),
+        ("search", json!({"pattern":"fn family_grant","path":"src"})),
+        ("find_files", json!({"glob":"**/*.md"})),
+        (
+            "read_file",
+            json!({"path":"src/mcp.rs","offset":1,"limit":60}),
+        ),
+        ("file_info", json!({"paths":["src/mcp.rs"]})),
+    ] {
+        let (txt, _) = stool(&e, &access, &sid, name, args.clone()).await;
+        if std::env::var_os("SHOW").is_some() {
+            eprintln!("--- {name}\n{txt}");
+        }
+        row(
+            &format!("{name} {args}")
+                .chars()
+                .take(33)
+                .collect::<String>(),
+            txt.len(),
+        );
+    }
+    eprintln!("{:<34}{total:>7}", "total");
 }

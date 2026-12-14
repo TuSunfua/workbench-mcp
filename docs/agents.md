@@ -60,6 +60,8 @@ Inside the workspace, no project is the default.
 
 Write tools are listed only if the workspace (before a pick: any granted one) is `read_write`; `run_command` and `read_output` only if it allows a program. Descriptions and instructions are English and short because the agent pays for them every turn: `tools/list` under 7 KB, instructions under 0.6 KB, enforced by an e2e test.
 
+Every tool refuses arguments its schema does not name and lists the ones it takes, because a misspelt `limit` silently ignored would turn into a full-file read.
+
 ### Why tools that look alike are all kept
 
 Each pair below overlaps a little, but each side is cheaper or safer in its own case. Do not merge them; do not add a third.
@@ -122,7 +124,7 @@ Each agent reads its instructions from different places, so the server has a **p
 
 - The profile is picked from the connecting app (OAuth client name, `clientInfo.name` at `initialize`, redirect host); unknown apps get `generic`. The agent can pass `agent="codex"` to override.
 - Files without `*` (like `CLAUDE.md`) are looked up in every folder from the root down to the agent's `path`; `path="services/api"` also returns `services/api/CLAUDE.md`.
-- Memory files, rules and the files they `@import` are returned in full while they fit the output budget, so a `CLAUDE.md` that is only `@AGENTS.md` costs no second call. Skills, agents, commands and whatever did not fit are listed with a one-line description and loaded with `file="..."`.
+- Memory files, rules and the files they `@import` are returned in full while they fit the output budget, so a `CLAUDE.md` that is only `@AGENTS.md` costs no second call; a file made only of imports is left out once everything it imports is shown. Other profiles are named only when nothing was found. Skills, agents, commands and whatever did not fit are listed with a one-line description and loaded with `file="..."`.
 - Add agents or change profiles under `[context.profiles.<name>]` (see `config.example.toml`).
 
 Never returned: only `.md`, `.mdc` and `.cursorrules`-style files matching the profile's globs, so `~/.claude/.credentials.json`, `settings.json` (may hold env, secrets and hooks), `~/.claude.json`, history, `*.jsonl` transcripts, `~/.codex/auth.json` and `~/.gemini/oauth_creds.json` stay out. Files inside projects still go through the deny list. Secret-looking strings (`sk-ant-…`, `ghp_…`, `AKIA…`, private keys, `password: …`) are redacted as an extra layer; do not keep secrets in instruction files.
