@@ -506,7 +506,8 @@ pub(crate) fn create_new(
     })
 }
 
-/// rename(2) that never replaces `to` (RENAME_NOREPLACE, link+unlink fallback for files).
+/// rename(2) that never replaces `to` (link+unlink fallback for files on
+/// filesystems without it).
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -516,6 +517,10 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     };
     let (f, t) = (c(from)?, c(to)?);
     // SAFETY: two valid NUL-terminated paths; no memory is shared.
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
+    // SAFETY: as above.
+    #[cfg(target_os = "linux")]
     let rc = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,
@@ -530,7 +535,7 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     let e = std::io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(libc::EINVAL | libc::ENOSYS)
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
             if std::fs::symlink_metadata(from).is_ok_and(|m| !m.is_dir()) =>
         {
             std::fs::hard_link(from, to)?;

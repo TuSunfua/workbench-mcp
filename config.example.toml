@@ -76,7 +76,7 @@ runtime_threads = 0            # auto: 1 per CPU (2-8)
 walk_budget_secs = 60          # time budget for one search / list_dir walk
 search_scan_mb = 4096          # bytes one search may read
 command_nice = 10              # lower CPU priority (0-19); costs nothing on an idle machine
-command_max_memory_mb = 0      # RLIMIT_AS per command process (0 = off)
+command_max_memory_mb = 0      # RLIMIT_AS per command process (0 = off; not enforced on macOS)
 command_max_file_mb = 16384    # RLIMIT_FSIZE: largest file a command may write (0 = off)
 
 [deny]

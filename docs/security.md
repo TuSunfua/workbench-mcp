@@ -13,6 +13,7 @@
 
 - Every path has `..` resolved lexically, then is canonicalized (symlinks resolved) and must stay inside a project the connector was granted; for a path that does not exist yet, the nearest existing ancestor is canonicalized.
 - The deny list (case-insensitive) applies to both the requested and the resolved path, so a symlink cannot reach `.env` under another name: `.env*`, `.git/`, `.ssh/`, `.aws/`, `.kube/`, `.docker/config.json`, `.netrc`, `.npmrc`, `*.pem`, `*.key`, `id_*`, `*.tfstate`, `credentials*`… Add yours in `[deny] extra`.
+- macOS opens one file under many spellings, so deny globs and the protected paths compare folded names on every platform (`policy::path::fold`): case, Unicode composition (NFC/NFD), compatibility letters (`.ſsh`), and the invisible characters HFS+ ignores. Paths through `..namedfork` (a file's data under another name) are refused.
 - The default deny list also blocks agent state when a project contains your home: `.claude.json`, `.claude/.credentials.json`, `.claude/settings.local.json`, `*.jsonl` under `.claude/` and `.codex/`, `.codex/auth.json`, `.gemini/oauth_creds.json`.
 - Writes into a `read_only` workspace are refused by every write tool. A session works in one workspace, fixed at its first pick, and file tools only resolve paths in its projects; a folder shared by two workspaces is read-write only in a session of the read-write one.
 - The server's data dir and config file are always off limits. Walkers do not follow symlinks.
@@ -27,7 +28,7 @@
 - Path-looking arguments (absolute, `~`, containing `..`) must be inside a project of the session's workspace; arguments naming denied files are refused.
 - Clean environment (`env_clear`): only `PATH`, `HOME`, `LANG`, a few no-color/no-pager variables, plus the rule's `pass_env` and `env`. Your secret variables do not reach commands.
 - stdin closed, own process group. The whole group is killed when the command ends, times out, is stopped with `read_output stop=true`, when you run `workbench-mcp lock`, and on SIGTERM or Ctrl-C. No orphans. A dropped connection (e.g. Cloudflare's 100 s cut) does not stop the command; its result stays available to `read_output`, for the same token family only.
-- Commands run at `nice` 10, without core dumps, with each written file capped at 16 GB (`RLIMIT_FSIZE`); `RLIMIT_AS` can be set with `command_max_memory_mb`.
+- Commands run at `nice` 10, without core dumps, with each written file capped at 16 GB (`RLIMIT_FSIZE`); `RLIMIT_AS` can be set with `command_max_memory_mb` (macOS does not enforce it).
 - Output is capped at 8 MB per stream; the output store has a hard memory cap (see [limits](configuration.md#limits)).
 - A refusal tells the agent to hand you one command with one line on why, instead of working around it.
 
@@ -42,6 +43,7 @@ Defended against:
 - A stolen token: it expires within an hour; a reused refresh token kills its family; `connectors <id> revoke`, `connectors revoke-all`, `connectors <id> workspace remove` and `lock` take effect at once.
 
 Not defended against; weigh these yourself:
+- On macOS the launchd service has no sandbox; the systemd unit limits writes to your code folder and the data dir.
 - **Allowing a build tool means allowing arbitrary code.** `cargo build` runs `build.rs`, `npm test`/`npm run` run `package.json` scripts, and `make`, `pytest`, `go test`… all run code from the repo as the server's user. A malicious repo (or an agent hit by prompt injection editing `build.rs` in read_write mode) can then read anything that user can, denied files included. If you enable these, run the server as a **dedicated user** or in **Docker** with only the needed repos mounted.
 - Git hooks (`.git/hooks/*`) run on `git commit`; your git config (`core.fsmonitor`, textconv…) still applies.
 - The deny list covers file tools and command arguments; an allowlisted program (e.g. `cat`, if you add it) reads files its own way. Do not add programs that read or write arbitrary files (`cat`, `cp`, `sh`, `python`, `node`, `find -exec`…) unless you accept that.

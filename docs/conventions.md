@@ -39,7 +39,7 @@ Rules for changing this repository, for people and agents alike.
 
 - New behaviour gets a test: a unit test next to the code, or an e2e test in `tests/e2e.rs` for anything an agent sees.
 - Security fixes get a test that fails without the fix.
-- `cargo test` passes before every push; CI runs fmt, clippy and tests.
+- `cargo test` passes before every push; CI runs fmt, clippy and tests on Linux and macOS.
 
 ## Docs
 

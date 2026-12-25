@@ -41,8 +41,10 @@ fn setup_with(extra: &str) -> Env {
 /// `workspaces` and `extra` are TOML; {WS} is the main project, {TMP} the temp dir.
 fn setup_full(workspaces: &str, extra: &str) -> Env {
     let t = tempfile::tempdir().unwrap();
-    let ws = t.path().join("ws");
-    let data = t.path().join("data");
+    // Canonical: the temp dir is behind a symlink on macOS.
+    let tmp = std::fs::canonicalize(t.path()).unwrap();
+    let ws = tmp.join("ws");
+    let data = tmp.join("data");
     std::fs::create_dir_all(ws.join("src")).unwrap();
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(t.path().join("two")).unwrap(); // for a second root
@@ -1553,13 +1555,12 @@ async fn special_files_and_modes() {
 
 /// Is a process gone (or only a zombie waiting to be reaped)?
 fn gone(pid: &str) -> bool {
-    match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
-        Err(_) => true,
-        Ok(st) => st
-            .rsplit(')')
-            .next()
-            .is_some_and(|rest| rest.trim_start().starts_with('Z')),
-    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    stat.trim().is_empty() || stat.trim().starts_with('Z')
 }
 
 async fn wait_gone(pid: &str) -> bool {
@@ -1625,24 +1626,17 @@ async fn commands_leave_nothing_behind() {
         &e.app,
         &access,
         "run_command",
-        json!({"program":"sh","args":["-c","ulimit -c; ulimit -f; read s < /proc/self/stat; echo $s"]}),
+        json!({"program":"sh","args":["-c","ulimit -c; ulimit -f; ps -o nice= -p $$"]}),
     )
     .await;
     assert!(!err, "{txt}");
     let lines: Vec<&str> = txt.lines().skip(1).collect();
     assert_eq!(lines[0], "0", "{txt}");
-    assert_eq!(
-        lines[1],
-        (16384u64 * 1024 * 1024 / 512).to_string(),
-        "{txt}"
-    );
-    let nice = lines[2]
-        .rsplit(')')
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(16);
-    assert_eq!(nice, Some("10"), "{txt}");
+    // Blocks of 512 or 1024 bytes, depending on the shell.
+    let blocks: u64 = lines[1].parse().unwrap();
+    let cap = 16384u64 * 1024 * 1024;
+    assert!([cap / 512, cap / 1024].contains(&blocks), "{txt}");
+    assert_eq!(lines[2].trim(), "10", "{txt}");
 }
 
 #[tokio::test]

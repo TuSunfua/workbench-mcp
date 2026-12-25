@@ -2,7 +2,7 @@
 
 ## Build
 
-Requirements: Rust 1.88 or newer (`curl https://sh.rustup.rs -sSf | sh`), `git`, a C compiler (`sudo apt install build-essential`).
+Requirements: Rust 1.88 or newer (`curl https://sh.rustup.rs -sSf | sh`), `git`, a C compiler (`sudo apt install build-essential`; on macOS `xcode-select --install` gives both). Linux or macOS.
 
 ```bash
 git clone git@github.com:TuSunfua/workbench-mcp.git
@@ -17,7 +17,9 @@ Update to a new version:
 git pull && cargo build --release && sudo install -m 755 target/release/workbench-mcp /usr/local/bin/
 ```
 
-Then restart the server (`sudo systemctl restart workbench-mcp` with systemd).
+Then restart the server (`sudo systemctl restart workbench-mcp` with systemd, `launchctl kickstart -k gui/$(id -u)/com.workbench-mcp` with launchd).
+
+On Apple silicon `/usr/local/bin` may not exist yet: `sudo mkdir -p /usr/local/bin`.
 
 ## First setup
 
@@ -81,6 +83,28 @@ If your code is not under `~/code`, edit `ReadWritePaths=` in `/etc/systemd/syst
 
 `workspace`, `project`, `command`, `passwd`, `connectors`, `lock`, `unlock` and `memory` work while the server runs; no restart needed.
 
+## Run in the background on macOS (launchd)
+
+[`deploy/com.workbench-mcp.plist`](../deploy/com.workbench-mcp.plist) runs the server as a LaunchAgent of your user: it starts at login and restarts after a crash.
+
+```bash
+mkdir -p ~/Library/LaunchAgents
+sed "s/YOUR_USER/$USER/g" deploy/com.workbench-mcp.plist > ~/Library/LaunchAgents/com.workbench-mcp.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.workbench-mcp.plist
+```
+
+| Task | Command |
+|---|---|
+| Status | `launchctl print gui/$(id -u)/com.workbench-mcp` |
+| Logs | `tail -f ~/Library/Logs/workbench-mcp.log` |
+| Restart | `launchctl kickstart -k gui/$(id -u)/com.workbench-mcp` |
+| Stop, and do not start at login | `launchctl bootout gui/$(id -u)/com.workbench-mcp`, then delete the plist |
+
+- There is no sandbox here, unlike the systemd unit: allowed commands can write wherever your user can. For isolation use Docker or a dedicated user.
+- macOS guards `~/Desktop`, `~/Documents`, `~/Downloads`, iCloud Drive and external drives. Keep projects elsewhere (`~/code`), or give `/usr/local/bin/workbench-mcp` Full Disk Access in System Settings → Privacy & Security.
+- Programs are looked up on the plist's `PATH`; add folders there if `workbench-mcp check` finds a program the service does not.
+- A sleeping Mac is unreachable.
+
 ## Run with Docker
 
 The most isolated setup: the server only sees the folder mounted at `/workspace`. [`docker-compose.yml`](../docker-compose.yml) runs two containers, `workbench` (the server) and `cloudflared` (the tunnel), sharing one network namespace, so no port is published on the host.
@@ -88,7 +112,7 @@ The most isolated setup: the server only sees the folder mounted at `/workspace`
 First run:
 
 ```bash
-mkdir -p data && sudo chown 1000:1000 data          # the server runs as uid 1000
+mkdir -p data                                       # on Linux also: sudo chown 1000:1000 data (the server runs as uid 1000)
 nano deploy/docker-config.toml                      # set public_url (and mode if you like)
 nano .env                                           # the two lines below; .env is git-ignored
 docker compose build
@@ -99,7 +123,7 @@ docker compose up -d
 `.env` (the token comes from step 2 of [docs/cloudflare.md](cloudflare.md)):
 
 ```
-WORKSPACE=/home/you/code
+WORKSPACE=/home/you/code        # macOS: /Users/you/code
 TUNNEL_TOKEN=eyJh...
 ```
 
@@ -115,5 +139,7 @@ In the tunnel's route, set **Service URL** to `http://localhost:8787`.
 | Stop | `docker compose down` |
 
 Notes:
+- Works the same on macOS with Docker Desktop; the folder in `WORKSPACE` must be under one shared in its settings (`/Users` is by default).
+- `deploy/docker-config.toml` is mounted read-only: edit workspaces and projects in that file, not with `workspace add`. Projects are container paths, e.g. `/workspace/api` for `$WORKSPACE/api`.
 - The image only has `git`. For `cargo`, `npm` and the like inside the container, add the toolchain to the [`Dockerfile`](../Dockerfile).
 - The container runs read-only, with every capability dropped and `no-new-privileges`. For `read_write`, the mounted workspace must be writable by uid 1000.

@@ -56,4 +56,4 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-CI runs the same. Keep comments minimal; put rationale in `docs/`. Everything in the repo is English.
+CI runs the same on Linux and macOS. From Linux, `cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings` checks the macOS code (`rustup target add aarch64-apple-darwin`). Keep comments minimal; put rationale in `docs/`. Everything in the repo is English.

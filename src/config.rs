@@ -129,26 +129,48 @@ pub struct Machine {
 impl Machine {
     pub fn detect() -> Self {
         let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
-        let total = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("MemTotal:")?
-                    .trim()
-                    .strip_suffix("kB")?
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-            })
-        });
+        let total = total_ram_mb();
         // "max" (no limit) does not parse and is ignored.
         let cgroup = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
-        let ram_mb = match (total.map(|kb| kb / 1024), cgroup.map(|b| b / MIB as u64)) {
+        let ram_mb = match (total, cgroup.map(|b| b / MIB as u64)) {
             (Some(t), Some(c)) => t.min(c),
             (t, c) => t.or(c).unwrap_or(4096),
         };
         Self { cpus, ram_mb }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn total_ram_mb() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = s.lines().find_map(|l| {
+        l.strip_prefix("MemTotal:")?
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    })?;
+    Some(kb / 1024)
+}
+
+#[cfg(target_os = "macos")]
+fn total_ram_mb() -> Option<u64> {
+    let mut bytes = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: hw.memsize is a u64; `len` is the size of the buffer passed.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            std::ptr::from_mut(&mut bytes).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && bytes > 0).then_some(bytes / MIB as u64)
 }
 
 impl Limits {
@@ -297,6 +319,7 @@ pub fn default_deny_patterns() -> Vec<String> {
         "**/.npmrc",
         "**/.pypirc",
         "**/.git-credentials",
+        "**/Library/Keychains/**",
         "**/*.pem",
         "**/*.key",
         "**/*.p12",

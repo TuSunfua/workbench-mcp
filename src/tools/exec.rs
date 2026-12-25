@@ -24,6 +24,13 @@ const COMMAND_QUEUE_WAIT: Duration = Duration::from_secs(60);
 const ASK_OWNER: &str = "Do not work around it. If it must run, ask the owner \
                          to run it: one command and one line on why.";
 
+/// macOS does not ship `C.UTF-8` in every version.
+const UTF8_LOCALE: &str = if cfg!(target_os = "macos") {
+    "en_US.UTF-8"
+} else {
+    "C.UTF-8"
+};
+
 #[derive(Default)]
 struct Stream {
     buf: Vec<u8>,
@@ -388,7 +395,7 @@ pub async fn run_command(app: &ToolCtx, a: RunArgs) -> ToolResult {
             "HOME",
             std::env::var_os("HOME").unwrap_or_else(|| "/".into()),
         )
-        .env("LANG", "C.UTF-8")
+        .env("LANG", UTF8_LOCALE)
         .env("TERM", "dumb")
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")

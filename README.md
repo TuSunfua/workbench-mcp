@@ -1,6 +1,6 @@
 # workbench-mcp
 
-A Rust MCP server that runs on your own Linux machine and lets AI agents read, search and edit code and run dev commands in folders you allow. Any MCP client with OAuth works (Claude, Codex, Gemini CLI, Cursor, VS Code…); Claude is the best tested. It is reached through **Cloudflare Tunnel**, so no port is opened on your machine.
+A Rust MCP server that runs on your own Linux or macOS machine and lets AI agents read, search and edit code and run dev commands in folders you allow. Any MCP client with OAuth works (Claude, Codex, Gemini CLI, Cursor, VS Code…); Claude is the best tested. It is reached through **Cloudflare Tunnel**, so no port is opened on your machine.
 
 ```
 Agent ──HTTPS──> Cloudflare ──tunnel──> cloudflared ──> 127.0.0.1:8787 workbench-mcp ──> your projects
@@ -11,7 +11,7 @@ Agent ──HTTPS──> Cloudflare ──tunnel──> cloudflared ──> 127.
 - **Token-efficient:** line-range reads, outlines, grouped search, exact-string edits or one diff for many files, head + tail of long output, short tool descriptions (under 7 KB for 15 tools), terminal noise stripped from command output.
 - **Fast and small:** ~5 MB binary, ~7 MB RAM when idle.
 
-Linux only (x86_64, ARM64). Docker works anywhere.
+Linux and macOS (x86_64, ARM64). Docker works anywhere.
 
 ## Quick start
 
@@ -69,7 +69,7 @@ Lost your phone or password: `passwd`, then `connectors revoke-all`. An agent do
 
 | Document | Contents |
 |---|---|
-| [Installation](docs/installation.md) | build, first setup, systemd, Docker |
+| [Installation](docs/installation.md) | build, first setup, systemd, launchd (macOS), Docker |
 | [Cloudflare Tunnel](docs/cloudflare.md) | tunnel, route, hardening |
 | [Agents](docs/agents.md) | connecting agents, the tools, paths, long commands |
 | [Configuration](docs/configuration.md) | `config.toml`, workspaces, limits |

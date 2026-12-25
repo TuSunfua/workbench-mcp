@@ -3,6 +3,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::config::DenyConfig;
 
@@ -68,7 +69,9 @@ impl PathGuard {
     ) -> anyhow::Result<Self> {
         let mut b = GlobSetBuilder::new();
         for p in deny.patterns.iter().chain(deny.extra.iter()) {
-            let g = GlobBuilder::new(p)
+            // ASCII case is globset's job; folding could break a class like `[Z-a]`.
+            let folded = if p.is_ascii() { p.clone() } else { fold(p) };
+            let g = GlobBuilder::new(&folded)
                 .literal_separator(true)
                 .case_insensitive(true)
                 .build()
@@ -207,11 +210,14 @@ impl PathGuard {
         if rel.as_os_str().is_empty() {
             return false;
         }
-        self.deny.is_match(rel)
+        match rel.to_str() {
+            Some(s) if s.is_ascii() => self.deny.is_match(rel),
+            _ => self.deny.is_match(fold(&rel.to_string_lossy())),
+        }
     }
 
     pub fn is_protected(&self, abs: &Path) -> bool {
-        self.protected.iter().any(|p| abs.starts_with(p))
+        self.protected.iter().any(|p| starts_with_folded(abs, p))
     }
 
     /// For walkers: is this absolute (non-symlink-followed) path allowed?
@@ -290,7 +296,37 @@ fn common_base(roots: &[PathBuf]) -> PathBuf {
     base
 }
 
-/// Lexically resolve `.` and `..` in an absolute path. `None` if it climbs above `/`.
+/// One spelling for every name a case-insensitive filesystem (macOS) takes for
+/// the same file: case, Unicode composition, and characters HFS+ ignores.
+fn fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    s.nfd()
+        .filter(|c| {
+            !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{206a}'..='\u{206f}' | '\u{feff}')
+        })
+        // Upper then lower also folds `ſ` to `s` and `ﬁ` to `fi`.
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .nfc()
+        .collect()
+}
+
+/// `Path::starts_with`, comparing folded names.
+fn starts_with_folded(p: &Path, prefix: &Path) -> bool {
+    let mut names = p.components();
+    prefix.components().all(|want| {
+        names.next().is_some_and(|got| {
+            let (got, want) = (got.as_os_str(), want.as_os_str());
+            got == want || fold(&got.to_string_lossy()) == fold(&want.to_string_lossy())
+        })
+    })
+}
+
+/// Lexically resolve `.` and `..` in an absolute path. `None` if it climbs
+/// above `/` or names a macOS fork (`file/..namedfork/data` is `file` itself).
 pub fn normalize(p: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -303,6 +339,7 @@ pub fn normalize(p: &Path) -> Option<PathBuf> {
                     return None;
                 }
             }
+            Component::Normal(n) if n.eq_ignore_ascii_case("..namedfork") => return None,
             Component::Normal(n) => out.push(n),
         }
     }
@@ -437,6 +474,76 @@ mod tests {
         ));
         assert!(matches!(
             g.resolve("keys/server.pem", Intent::Create),
+            Err(PathError::Denied)
+        ));
+    }
+
+    /// Other spellings a case-insensitive filesystem opens as the same file.
+    #[test]
+    fn deny_list_sees_through_spellings() {
+        let (t, _) = setup();
+        let roots = vec![std::fs::canonicalize(t.path().join("ws")).unwrap()];
+        let deny = DenyConfig {
+            extra: vec!["**/B\u{1ea3}o m\u{1ead}t/**".into()],
+            ..DenyConfig::default()
+        };
+        let g = PathGuard::new("w", true, roots, &deny, vec![]).unwrap();
+        let cwd = g.resolve(".", Intent::Existing).unwrap();
+        for p in [
+            ".\u{17f}sh/config",
+            ".\u{212a}ube/config",
+            ".g\u{200c}it/config",
+            "a.tf\u{fb06}ate",
+            "B\u{1ea3}o m\u{1ead}t/x",
+            "Ba\u{309}o ma\u{323}\u{302}t/x",
+            "B\u{1ea2}O M\u{1eac}T/x",
+        ] {
+            let r = g.resolve(p, Intent::Create);
+            assert!(matches!(r, Err(PathError::Denied)), "{p}: {r:?}");
+            let r = g.check_arg_path(&cwd, p);
+            assert!(matches!(r, Err(PathError::Denied)), "{p}: {r:?}");
+        }
+        let r = g.resolve_entry(".\u{17f}sh/x", Intent::Create);
+        assert!(matches!(r, Err(PathError::Denied)), "{r:?}");
+        assert!(g.resolve("B\u{1ea3}o c\u{e1}o.md", Intent::Create).is_ok());
+    }
+
+    #[test]
+    fn protected_paths_ignore_case() {
+        let (t, _) = setup();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let deny = DenyConfig::default();
+        let protected = vec![root.join("data"), root.join("config.toml")];
+        let g = PathGuard::new("w", true, vec![root], &deny, protected).unwrap();
+        let cwd = g.resolve(".", Intent::Existing).unwrap();
+        for p in ["data", "DATA/state.json", "Config.toml"] {
+            let r = g.resolve_entry(p, Intent::Create);
+            assert!(matches!(r, Err(PathError::Denied)), "{p}: {r:?}");
+            assert!(g.check_arg_path(&cwd, p).is_err(), "{p}");
+        }
+        assert!(g.resolve("database/x", Intent::Create).is_ok());
+    }
+
+    #[test]
+    fn named_forks_refused() {
+        let (_t, g) = setup();
+        let cwd = g.resolve(".", Intent::Existing).unwrap();
+        for p in [".env/..namedfork/data", "src/main.rs/..NamedFork/rsrc"] {
+            assert!(g.resolve(p, Intent::Existing).is_err(), "{p}");
+            assert!(g.resolve(p, Intent::Create).is_err(), "{p}");
+            assert!(g.resolve_entry(p, Intent::Create).is_err(), "{p}");
+            assert!(g.check_arg_path(&cwd, p).is_err(), "{p}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn existing_files_under_another_case() {
+        let (_t, g) = setup();
+        let r = g.resolve("SRC/Main.rs", Intent::Existing).unwrap();
+        assert_eq!(r.rel, PathBuf::from("src/main.rs"));
+        assert!(matches!(
+            g.resolve(".ENV", Intent::Existing),
             Err(PathError::Denied)
         ));
     }

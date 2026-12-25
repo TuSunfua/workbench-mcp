@@ -1,10 +1,8 @@
 //! workbench-mcp: a secure, token-efficient remote MCP server that lets AI
 //! agents work on code on your own machine, behind Cloudflare Tunnel.
 
-#[cfg(not(target_os = "linux"))]
-compile_error!(
-    "workbench-mcp currently supports Linux only (process groups, O_NOFOLLOW, systemd)."
-);
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("workbench-mcp supports Linux and macOS only (process groups, O_NOFOLLOW).");
 
 pub mod admin;
 pub mod audit;

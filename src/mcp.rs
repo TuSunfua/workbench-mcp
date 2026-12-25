@@ -16,7 +16,13 @@ use crate::workspace::Workspace;
 
 pub const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Tools act on the owner's Linux machine. Every session:
+const OS: &str = if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "Linux"
+};
+
+const INSTRUCTIONS: &str = "Every session:
 1. use_workspace: the one the owner's request is about (list below; if unclear, ask). Fixed for the session.
 2. agent_context (the owner's rules; follow them) and session_memory (recall).
 3. Find code with outline, search, find_files; read_file only the lines you need. Edit with edit_file or apply_patch; file_op moves, copies, deletes. run_command runs only the listed programs; if refused, ask the owner instead of working around it.
@@ -378,7 +384,10 @@ async fn process(ctx: &Caller, msg: Value) -> Option<Value> {
 /// The fixed steps plus the granted workspaces. A session always starts
 /// with no workspace, so the agent's first call is the same everywhere.
 fn instructions(c: &Caller) -> String {
-    format!("{INSTRUCTIONS}\n{}", crate::tools::workspace_list(c))
+    format!(
+        "Tools act on the owner's {OS} machine. {INSTRUCTIONS}\n{}",
+        crate::tools::workspace_list(c)
+    )
 }
 
 fn tool_result(text: String, is_error: bool) -> Value {

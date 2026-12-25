@@ -56,7 +56,7 @@ HTTP ─> server::guard_layer ─> /mcp ─> mcp (JSON-RPC) ─> tools::call(Cal
 - Projects have no names. `PathGuard` keeps their canonical paths and a base: the deepest folder holding all of them (the project itself when there is one). A relative path is joined to the base; an absolute path is taken as is. Either must land inside a project; for a relative path outside every project with several projects, `PathError::PickProject` lists them (`api/, web/`).
 - Output paths are relative to the base (absolute when the base is `/`), so every shown path can be passed back. No project is the default.
 - `..` is resolved lexically, then the result is canonicalized and must still be inside a project; for a new path the nearest existing ancestor is canonicalized.
-- Deny globs are checked against the requested and the resolved path. The data dir and config file are always protected.
+- Deny globs are checked against the requested and the resolved path, both folded (see [security.md](security.md#file-access)). The data dir and config file are always protected.
 - `tools::Scope` covers every project of the workspace when a listing or search has no path (with several, the base itself is not a project).
 
 ## Commands (`tools/exec.rs`)
